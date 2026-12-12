@@ -1,5 +1,6 @@
 package ru.ymd.downloader
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.os.Build
@@ -24,6 +25,20 @@ class Downloader(private val context: Context) {
     )
 
     data class Result(val fileName: String, val format: String)
+
+    /** Поток-счётчик: считает точный размер итогового файла без выделения памяти (0 байт ОЗУ). */
+    private class CountingOutputStream : OutputStream() {
+        var count: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            count++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            count += len
+        }
+    }
 
     /**
      * @param wantNativeFlac переупаковывать FLAC-в-MP4 в настоящий .flac
@@ -77,28 +92,133 @@ class Downloader(private val context: Context) {
         val name = track.baseName()
         return when {
             FlacRemux.isNativeFlac(bytes) ->
-                saveToMusic("$name.flac", "audio/flac") { it.write(bytes) }
+                saveToMusic("$name.flac", "audio/flac", bytes.size.toLong(), hasCover = true) {
+                    it.write(bytes)
+                }
 
             FlacRemux.isMp4(bytes) -> {
                 val plan = if (wantNativeFlac) {
                     try { FlacRemux.plan(bytes) } catch (e: FlacRemux.NotFlacMp4) { null }
                 } else null
                 if (plan != null) {
-                    saveToMusic("$name.flac", "audio/flac") { FlacRemux.write(bytes, plan, track, cover, it) }
+                    // Считаем точный размер FLAC без дублирования массива в памяти
+                    val counter = CountingOutputStream()
+                    FlacRemux.write(bytes, plan, track, cover, counter)
+                    saveToMusic("$name.flac", "audio/flac", counter.count, hasCover = cover != null) {
+                        FlacRemux.write(bytes, plan, track, cover, it)
+                    }
                 } else {
-                    saveToMusic("$name.m4a", "audio/mp4") { it.write(bytes) }
+                    saveToMusic("$name.m4a", "audio/mp4", bytes.size.toLong(), hasCover = true) {
+                        it.write(bytes)
+                    }
                 }
             }
 
             else -> {
                 val tagged = Id3.attach(bytes, track, cover)
-                saveToMusic("$name.mp3", "audio/mpeg") { it.write(tagged) }
+                saveToMusic("$name.mp3", "audio/mpeg", tagged.size.toLong(), hasCover = cover != null) {
+                    it.write(tagged)
+                }
             }
         }
     }
 
+    /** Возвращает размер существующего файла в «Музыка/MusicDownloader» или -1, если файла нет. */
+    private fun getExistingFileSize(fileName: String): Long {
+        val subDir = "MusicDownloader"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val projection = arrayOf(MediaStore.MediaColumns.SIZE)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(fileName, "%$subDir%")
+            var maxSize = -1L
+            resolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                while (cursor.moveToNext()) {
+                    if (sizeIdx >= 0) {
+                        val size = cursor.getLong(sizeIdx)
+                        if (size > maxSize) maxSize = size
+                    }
+                }
+            }
+            return maxSize
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                subDir
+            )
+            val file = File(dir, fileName)
+            return if (file.exists()) file.length() else -1L
+        }
+    }
+
+    /** Удаляет существующий недокачанный/несовпадающий файл, чтобы не появлялись дубли с (1). */
+    private fun deleteExistingFile(fileName: String) {
+        val subDir = "MusicDownloader"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(fileName, "%$subDir%")
+            resolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                while (cursor.moveToNext()) {
+                    if (idIdx >= 0) {
+                        val id = cursor.getLong(idIdx)
+                        val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                        try {
+                            resolver.delete(uri, null, null)
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                subDir
+            )
+            val file = File(dir, fileName)
+            if (file.exists()) file.delete()
+        }
+    }
+
     /** Сохранение в общую папку «Музыка/MusicDownloader». */
-    private fun saveToMusic(fileName: String, mime: String, write: (OutputStream) -> Unit): Result {
+    private fun saveToMusic(
+        fileName: String,
+        mime: String,
+        expectedSize: Long,
+        hasCover: Boolean,
+        write: (OutputStream) -> Unit
+    ): Result {
+        val existingSize = getExistingFileSize(fileName)
+        val alreadyComplete = if (hasCover) {
+            existingSize == expectedSize && expectedSize > 0
+        } else {
+            // Если обложка в этот раз не загрузилась, но файл на диске уже полный (с обложкой) — не затираем его
+            existingSize >= expectedSize && expectedSize > 0
+        }
+
+        if (alreadyComplete) {
+            return Result(fileName, fileName.substringAfterLast('.'))
+        } else if (existingSize >= 0) {
+            // Файл есть, но он недокачан (включая 0 байт) или без обложки — удаляем, чтобы записать без (1)
+            deleteExistingFile(fileName)
+        }
+
         val subDir = "MusicDownloader"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
