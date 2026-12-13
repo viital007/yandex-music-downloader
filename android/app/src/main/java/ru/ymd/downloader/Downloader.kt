@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import java.io.BufferedOutputStream
 import java.io.File
@@ -16,14 +17,6 @@ import java.io.OutputStream
  * переупаковать FLAC, вшить теги и сохранить в общую папку «Музыка».
  */
 class Downloader(private val context: Context) {
-
-    data class Progress(
-        val current: Int,
-        val total: Int,
-        val title: String,
-        val bytes: Long = 0,
-        val totalBytes: Long = 0,
-    )
 
     data class Result(val fileName: String, val format: String)
 
@@ -39,6 +32,23 @@ class Downloader(private val context: Context) {
         override fun write(b: ByteArray, off: Int, len: Int) {
             count += len
         }
+    }
+
+    /** Быстрая проверка без обращения к сети: если трек уже есть в папке (> 10 КБ), возвращает его имя. */
+    fun findExistingTrackFile(track: Track, quality: Quality): Result? {
+        val base = track.baseName()
+        val exts = when (quality) {
+            Quality.FLAC -> listOf("flac", "m4a", "mp3")
+            Quality.AUTO -> listOf("flac", "mp3", "m4a")
+            Quality.MP3_320 -> listOf("mp3", "m4a", "flac")
+        }
+        for (ext in exts) {
+            val fileName = "$base.$ext"
+            if (getExistingFileSize(fileName) > 10 * 1024L) {
+                return Result(fileName, ext)
+            }
+        }
+        return null
     }
 
     /**
@@ -71,7 +81,6 @@ class Downloader(private val context: Context) {
     ): Result {
         val bytes = Http.getBytes(source.url, onBytes)
 
-        // Лучше честная ошибка, чем молча сохранённый пустой файл (обсуждение #51)
         if (bytes.size < 1024) {
             throw Exception(
                 "Аудио скачалось пустым (${bytes.size} байт). Обычно это значит, " +
@@ -85,7 +94,6 @@ class Downloader(private val context: Context) {
             YandexMusic.coverUrl(track.coverUri)?.let { Http.getBytes(it) }
         } catch (e: Exception) { null }
 
-        // Определяем формат по содержимому: поле codec из API бывает неточным
         val name = track.baseName()
         return when {
             FlacRemux.isNativeFlac(bytes) ->
@@ -117,6 +125,76 @@ class Downloader(private val context: Context) {
                 }
             }
         }
+    }
+
+    /** Создаёт или обновляет файл плейлиста .m3u в папке «Музыка/MusicDownloader». */
+    fun saveM3uPlaylist(playlistTitle: String, fileNames: List<String>): String? {
+        if (fileNames.isEmpty()) return null
+        val forbidden = "<>:\"/\\|?*"
+        val safeTitle = buildString {
+            for (ch in playlistTitle) {
+                append(if (ch.code < 0x20 || forbidden.contains(ch)) '_' else ch)
+            }
+        }.trim().take(100).ifEmpty { "Playlist" }
+
+        val m3uName = "$safeTitle.m3u"
+        val content = buildString {
+            appendLine("#EXTM3U")
+            for (fn in fileNames) {
+                appendLine(fn)
+            }
+        }.toByteArray(Charsets.UTF_8)
+
+        val subDir = "MusicDownloader"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val filesUri = MediaStore.Files.getContentUri("external")
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(m3uName, "%$subDir%")
+            try {
+                resolver.query(filesUri, projection, selection, selectionArgs, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    while (cursor.moveToNext()) {
+                        if (idIdx >= 0) {
+                            val id = cursor.getLong(idIdx)
+                            val uri = ContentUris.withAppendedId(filesUri, id)
+                            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val direct = directMusicFile(m3uName)
+            if (direct.exists()) {
+                try { direct.delete() } catch (_: Exception) {}
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, m3uName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/x-mpegurl")
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_MUSIC + File.separator + subDir
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(filesUri, values) ?: return null
+            try {
+                resolver.openOutputStream(uri)?.use { it.write(content) }
+            } catch (e: Throwable) {
+                resolver.delete(uri, null, null)
+                return null
+            }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } else {
+            val file = directMusicFile(m3uName)
+            file.parentFile?.mkdirs()
+            file.writeBytes(content)
+        }
+        return m3uName
     }
 
     private fun directMusicFile(fileName: String): File {
@@ -235,8 +313,6 @@ class Downloader(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
 
-            // Если старый битый файл от прошлой установки нельзя удалить по правилам Android 11+,
-            // пробуем перезаписать его содержимое поверх по старому Uri, чтобы не создавать (1)
             if (existingUri != null) {
                 try {
                     val out = resolver.openOutputStream(existingUri, "wt")
@@ -279,5 +355,20 @@ class Downloader(private val context: Context) {
             }
         }
         return Result(fileName, fileName.substringAfterLast('.'))
+    }
+
+    companion object {
+        /** Возвращает свободное место в папке Музыка в мегабайтах. */
+        fun getFreeMusicSpaceMb(): Long {
+            return try {
+                @Suppress("DEPRECATION")
+                val path = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                if (!path.exists()) path.mkdirs()
+                val stat = StatFs(path.absolutePath)
+                stat.availableBytes / (1024L * 1024L)
+            } catch (_: Exception) {
+                -1L
+            }
+        }
     }
 }
