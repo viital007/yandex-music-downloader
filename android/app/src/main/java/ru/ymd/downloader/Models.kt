@@ -35,6 +35,19 @@ data class Track(
     }
 }
 
+/** Пакет треков с названием альбома/плейлиста. */
+data class TrackBatch(
+    val title: String,
+    val tracks: List<Track>,
+    val isCollection: Boolean,
+)
+
+/** Запись в журнале загрузок. */
+data class LogEntry(
+    val text: String,
+    val isError: Boolean,
+)
+
 /** Что вернул API для скачивания: ссылка, кодек и (для FLAC) ключ расшифровки. */
 data class AudioSource(
     val url: String,
