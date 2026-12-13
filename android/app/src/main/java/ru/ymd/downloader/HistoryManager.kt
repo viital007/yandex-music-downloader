@@ -77,8 +77,8 @@ object HistoryManager {
         mainHandler.post {
             items.removeAll { it.url.equals(cleanUrl, ignoreCase = true) }
             items.add(0, newItem)
-            if (items.size > 500) {
-                items.removeRange(500, items.size)
+            while (items.size > 500) {
+                items.removeAt(items.lastIndex)
             }
             val snapshot = items.toList()
             Thread { saveToStorage(appCtx, snapshot) }.start()
