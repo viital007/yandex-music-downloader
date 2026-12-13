@@ -199,9 +199,10 @@ class DownloadService : Service() {
         var totalFailedAll = 0
 
         while (!DownloadState.isCancelledFlag) {
-            val next = DownloadState.popNextLink() ?: break
+            val popped = DownloadState.popNextLink() ?: break
+            val next = popped.first
+            val remainingAfter = popped.second
             batchesProcessed++
-            val remainingAfter = DownloadState.linkQueue.size
             val queueTag = if (batchesProcessed > 1 || remainingAfter > 0) {
                 "[Сборка #$batchesProcessed] "
             } else ""
@@ -231,7 +232,6 @@ class DownloadService : Service() {
                 continue
             }
 
-            // Фиксируем сборку в истории сразу при старте
             HistoryManager.record(
                 context = this,
                 url = next.url,
