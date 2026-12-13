@@ -130,7 +130,7 @@ class MainActivity : ComponentActivity() {
                     val intent = super.createIntent(context, input)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         val initialUri = Uri.parse(
-                            "content://com.android.externalstorage.documents/document/primary%3AMusic%2FMusicDownloader"
+                            "content://com.android.externalstorage.documents/document/primary%3ADocuments%2FMusicDownloader"
                         )
                         intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
                     }
@@ -485,7 +485,7 @@ class MainActivity : ComponentActivity() {
 
                     if (filteredHistory.isEmpty()) {
                         Text(
-                            "История пока пуста. Если вы переустановили приложение, нажмите «Загрузить history.json» выше и выберите файл в папке Music/MusicDownloader.",
+                            "История пока пуста. Файл сохраняется в Documents/MusicDownloader/history.json — после переустановки нажмите «Загрузить history.json» выше.",
                             color = TextGrey,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(vertical = 6.dp)
