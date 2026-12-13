@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -42,17 +41,10 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settings: Settings
 
-    @Volatile
-    private var isPausedFlag = false
-
-    @Volatile
-    private var isCancelledFlag = false
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
 
-        // Ссылка, пришедшая через «Поделиться»
         val shared = if (intent?.action == Intent.ACTION_SEND)
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty() else ""
 
@@ -63,24 +55,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requiredAudioPermissions(): Array<String> {
-        return when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-                arrayOf(Manifest.permission.READ_MEDIA_AUDIO)
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-            else ->
-                arrayOf(
-                    Manifest.permission.READ_EXTERNAL_STORAGE,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE
-                )
+    private fun requiredPermissions(): Array<String> {
+        val list = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            list.add(Manifest.permission.READ_MEDIA_AUDIO)
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        } else {
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
+        return list.toTypedArray()
     }
 
-    private fun hasAudioPermissions(): Boolean {
-        return requiredAudioPermissions().all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    private fun hasAudioPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
         }
+        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
     }
 
     @Composable
@@ -92,82 +87,52 @@ class MainActivity : ComponentActivity() {
         var nativeFlac by remember { mutableStateOf(settings.nativeFlac) }
         var lyrics by remember { mutableStateOf(settings.lyrics) }
 
-        var busy by remember { mutableStateOf(false) }
-        var paused by remember { mutableStateOf(false) }
-        var status by remember { mutableStateOf("Готов к работе") }
-        var progress by remember { mutableStateOf(0f) }
-        val log = remember { mutableStateListOf<String>() }
-        val failedTracks = remember { mutableStateListOf<Track>() }
+        var fastSkip by remember { mutableStateOf(settings.fastSkip) }
+        var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
+        var createM3u by remember { mutableStateOf(settings.createM3u) }
+        var vibrateOnFinish by remember { mutableStateOf(settings.vibrateOnFinish) }
+
+        var fetchingList by remember { mutableStateOf(false) }
+        var onlyErrorsLog by remember { mutableStateOf(false) }
+        var freeSpaceMb by remember { mutableStateOf(Downloader.getFreeMusicSpaceMb()) }
         var update by remember { mutableStateOf<UpdateChecker.Update?>(null) }
-        var permissionGranted by remember { mutableStateOf(hasAudioPermissions()) }
+        var audioGranted by remember { mutableStateOf(hasAudioPermission()) }
+
+        val busy = DownloadState.busy || fetchingList
+        val paused = DownloadState.paused
+        val status = DownloadState.status
+        val progress = DownloadState.progress
+        val log = DownloadState.log
+        val failedTracks = DownloadState.failedTracks
 
         val permissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
-        ) { result ->
-            permissionGranted = result.values.all { it } || hasAudioPermissions()
+        ) {
+            audioGranted = hasAudioPermission()
         }
 
         LaunchedEffect(Unit) {
-            if (!permissionGranted) {
-                permissionLauncher.launch(requiredAudioPermissions())
+            if (!audioGranted) {
+                permissionLauncher.launch(requiredPermissions())
             }
             update = withContext(Dispatchers.IO) { UpdateChecker.check(BuildConfig.VERSION_NAME) }
         }
 
-        fun addLog(line: String) {
-            log.add(line)
-            if (log.size > 300) log.removeAt(0)
+        LaunchedEffect(busy) {
+            if (!busy) {
+                freeSpaceMb = withContext(Dispatchers.IO) { Downloader.getFreeMusicSpaceMb() }
+            }
         }
 
-        fun startTracksDownload(tracksToLoad: List<Track>, isRetryMode: Boolean) {
-            if (!hasAudioPermissions()) {
-                permissionLauncher.launch(requiredAudioPermissions())
+        fun launchService(batch: TrackBatch, isRetry: Boolean) {
+            if (!hasAudioPermission()) {
+                permissionLauncher.launch(requiredPermissions())
             }
-            busy = true
-            paused = false
-            isPausedFlag = false
-            isCancelledFlag = false
-            progress = 0f
-            if (!isRetryMode) {
-                log.clear()
-                failedTracks.clear()
-            } else {
-                addLog("── Повторная загрузка (${tracksToLoad.size} шт.) ──")
+            DownloadState.prepareQueue(batch, isRetry)
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = DownloadService.ACTION_START
             }
-
-            lifecycleScope.launch {
-                try {
-                    val result = withContext(Dispatchers.IO) {
-                        downloadTrackList(
-                            tracks = tracksToLoad,
-                            token = token,
-                            quality = quality,
-                            nativeFlac = nativeFlac,
-                            lyrics = lyrics,
-                            onStatus = { s -> status = s },
-                            onProgress = { p -> progress = p },
-                            onLog = { l -> addLog(l) },
-                            onTrackSuccess = { track ->
-                                failedTracks.removeAll { it.trackId == track.trackId }
-                            },
-                            onTrackFailed = { track ->
-                                if (failedTracks.none { it.trackId == track.trackId }) {
-                                    failedTracks.add(track)
-                                }
-                            }
-                        )
-                    }
-                    status = result
-                    progress = 1f
-                } catch (e: Exception) {
-                    status = "Ошибка: " + (e.message ?: e.toString())
-                    addLog("Ошибка: " + (e.message ?: e.toString()))
-                } finally {
-                    busy = false
-                    paused = false
-                    isPausedFlag = false
-                }
-            }
+            ContextCompat.startForegroundService(context, intent)
         }
 
         Column(
@@ -181,20 +146,30 @@ class MainActivity : ComponentActivity() {
             Text("Яндекс.Музыка · FLAC / MP3 · обложка, теги, текст",
                 color = TextGrey, fontSize = 12.sp)
 
-            if (!permissionGranted) {
+            if (!audioGranted) {
                 Spacer(Modifier.height(10.dp))
                 Button(
-                    onClick = { permissionLauncher.launch(requiredAudioPermissions()) },
+                    onClick = { permissionLauncher.launch(requiredPermissions()) },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = RedBtn)
                 ) {
                     Text(
-                        "Разрешить доступ к аудио (чтобы не было дублей)",
+                        "Разрешить доступ к аудио (защита от дублей)",
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+
+            if (freeSpaceMb in 0..500) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Мало свободной памяти: осталось $freeSpaceMb МБ",
+                    color = RedBtn,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
 
             update?.let { u ->
@@ -235,16 +210,14 @@ class MainActivity : ComponentActivity() {
                         val clean = Settings.extractToken(token)
                         token = clean
                         settings.token = clean
-                        status = if (clean.isBlank()) "Токен очищен"
-                        else "Токен сохранён (${clean.length} символов)"
+                        DownloadState.updateStatus(
+                            if (clean.isBlank()) "Токен очищен"
+                            else "Токен сохранён (${clean.length} символов)"
+                        )
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Yellow)
                 ) { Text("Сохранить", color = Bg, fontWeight = FontWeight.Bold) }
             }
-            Text(
-                "Нужен один раз. Для FLAC требуется подписка Яндекс.Плюс.",
-                color = TextGrey, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)
-            )
 
             Spacer(Modifier.height(18.dp))
 
@@ -287,6 +260,18 @@ class MainActivity : ComponentActivity() {
             CheckRow("Сохранять текст песни", lyrics) {
                 lyrics = it; settings.lyrics = it
             }
+            CheckRow("Быстрый пропуск уже скачанных (экономит трафик)", fastSkip) {
+                fastSkip = it; settings.fastSkip = it
+            }
+            CheckRow("Только по Wi-Fi (автопауза при обрыве)", wifiOnly) {
+                wifiOnly = it; settings.wifiOnly = it
+            }
+            CheckRow("Создавать файл плейлиста .m3u", createM3u) {
+                createM3u = it; settings.createM3u = it
+            }
+            CheckRow("Вибросигнал по завершении", vibrateOnFinish) {
+                vibrateOnFinish = it; settings.vibrateOnFinish = it
+            }
 
             Spacer(Modifier.height(18.dp))
 
@@ -295,30 +280,31 @@ class MainActivity : ComponentActivity() {
                 Button(
                     onClick = {
                         val link = url.trim()
-                        if (link.isBlank()) { status = "Вставьте ссылку"; return@Button }
-                        if (token.isBlank()) { status = "Сначала сохраните токен"; return@Button }
-                        if (!hasAudioPermissions()) {
-                            permissionLauncher.launch(requiredAudioPermissions())
-                        }
-                        busy = true
-                        paused = false
-                        isPausedFlag = false
-                        isCancelledFlag = false
-                        progress = 0f
-                        log.clear()
-                        failedTracks.clear()
-                        status = "Получаю список треков…"
+                        if (link.isBlank()) { DownloadState.updateStatus("Вставьте ссылку"); return@Button }
+                        if (token.isBlank()) { DownloadState.updateStatus("Сначала сохраните токен"); return@Button }
+
+                        fetchingList = true
+                        DownloadState.updateStatus("Получаю список треков…")
 
                         lifecycleScope.launch {
                             try {
-                                val tracks = withContext(Dispatchers.IO) {
-                                    fetchTracks(link, token)
+                                val batch = withContext(Dispatchers.IO) {
+                                    if (!YandexMusic.isYandexUrl(link)) {
+                                        throw Exception("Это не ссылка на Яндекс.Музыку")
+                                    }
+                                    val parsed = YandexMusic.parseUrl(link)
+                                        ?: throw Exception("Не удалось разобрать ссылку")
+                                    val b = YandexMusic.fetchBatch(parsed, token)
+                                    if (b.tracks.isEmpty()) throw Exception("Треки не найдены")
+                                    b
                                 }
-                                startTracksDownload(tracks, isRetryMode = false)
+                                fetchingList = false
+                                launchService(batch, isRetry = false)
                             } catch (e: Exception) {
-                                busy = false
-                                status = "Ошибка: " + (e.message ?: e.toString())
-                                addLog("Ошибка: " + (e.message ?: e.toString()))
+                                fetchingList = false
+                                val msg = "Ошибка: " + (e.message ?: e.toString())
+                                DownloadState.updateStatus(msg)
+                                DownloadState.addLog(msg, isError = true)
                             }
                         }
                     },
@@ -328,13 +314,17 @@ class MainActivity : ComponentActivity() {
                     Text("Скачать", color = Bg, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 }
 
-                // Кнопка повторного скачивания треков с крестиком
                 if (failedTracks.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = {
-                            if (token.isBlank()) { status = "Сначала сохраните токен"; return@Button }
-                            startTracksDownload(failedTracks.toList(), isRetryMode = true)
+                            if (token.isBlank()) { DownloadState.updateStatus("Сначала сохраните токен"); return@Button }
+                            val retryBatch = TrackBatch(
+                                title = DownloadState.queueTitle,
+                                tracks = failedTracks.toList(),
+                                isCollection = false
+                            )
+                            launchService(retryBatch, isRetry = true)
                         },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Bg2)
@@ -348,13 +338,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } else {
-                // Во время загрузки показываем кнопки «Пауза / Продолжить» и «Стоп»
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = {
-                            paused = !paused
-                            isPausedFlag = paused
+                            val nextPaused = !DownloadState.isPausedFlag
+                            DownloadState.setPausedState(nextPaused)
+                            startService(
+                                Intent(context, DownloadService::class.java).apply {
+                                    action = DownloadService.ACTION_UPDATE_NOTIF
+                                }
+                            )
                         },
+                        enabled = !fetchingList,
                         modifier = Modifier.weight(1f).height(52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Yellow)
                     ) {
@@ -370,11 +365,16 @@ class MainActivity : ComponentActivity() {
 
                     Button(
                         onClick = {
-                            isCancelledFlag = true
-                            isPausedFlag = false
-                            paused = false
-                            status = "Останавливаю…"
+                            DownloadState.isCancelledFlag = true
+                            DownloadState.setPausedState(false)
+                            DownloadState.updateStatus("Останавливаю…")
+                            startService(
+                                Intent(context, DownloadService::class.java).apply {
+                                    action = DownloadService.ACTION_UPDATE_NOTIF
+                                }
+                            )
                         },
+                        enabled = !fetchingList,
                         modifier = Modifier.height(52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = RedBtn)
                     ) {
@@ -397,25 +397,66 @@ class MainActivity : ComponentActivity() {
 
             if (log.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
-                Text("Журнал", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Журнал", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Row {
+                        FilterChip(
+                            selected = !onlyErrorsLog,
+                            onClick = { onlyErrorsLog = false },
+                            label = { Text("Все (${log.size})", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = Bg2,
+                                labelColor = Color.White,
+                                selectedContainerColor = Yellow,
+                                selectedLabelColor = Bg
+                            )
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        val errCount = log.count { it.isError }
+                        FilterChip(
+                            selected = onlyErrorsLog,
+                            onClick = { onlyErrorsLog = true },
+                            label = { Text("Ошибки ($errCount)", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = Bg2,
+                                labelColor = Color.White,
+                                selectedContainerColor = RedBtn,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
+                val visibleLog = if (onlyErrorsLog) log.filter { it.isError } else log
                 SelectionContainer {
                     Column(
                         Modifier.fillMaxWidth()
                             .background(Color(0xFF11111D))
                             .padding(10.dp)
                     ) {
-                        log.forEach {
-                            Text(it, color = Color(0xFFBBBBCC), fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace)
+                        visibleLog.forEach { entry ->
+                            Text(
+                                entry.text,
+                                color = if (entry.isError) Color(0xFFFF7A7A) else Color(0xFFBBBBCC),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
                     }
                 }
             }
 
             Spacer(Modifier.height(24.dp))
-            Text("Файлы сохраняются в папку Музыка/MusicDownloader",
-                color = TextGrey, fontSize = 11.sp)
+            val freeText = if (freeSpaceMb >= 0) " · Свободно: ${freeSpaceMb / 1024} ГБ (${freeSpaceMb} МБ)" else ""
+            Text(
+                "Файлы сохраняются в Музыка/MusicDownloader$freeText",
+                color = TextGrey,
+                fontSize = 11.sp
+            )
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = {
                 startActivity(Intent(Intent.ACTION_VIEW,
@@ -424,113 +465,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun fetchTracks(link: String, token: String): List<Track> {
-        if (!YandexMusic.isYandexUrl(link)) {
-            throw Exception("Это не ссылка на Яндекс.Музыку")
-        }
-        val parsed = YandexMusic.parseUrl(link)
-            ?: throw Exception("Не удалось разобрать ссылку. Поддерживаются треки, альбомы, плейлисты и подкасты.")
-
-        val tracks = YandexMusic.listTracks(parsed, token)
-        if (tracks.isEmpty()) throw Exception("Треки не найдены")
-        return tracks
-    }
-
-    /** Скачивание списка треков с поддержкой паузы, отмены и автоповтора при обрывах связи. */
-    private suspend fun downloadTrackList(
-        tracks: List<Track>,
-        token: String,
-        quality: Quality,
-        nativeFlac: Boolean,
-        lyrics: Boolean,
-        onStatus: (String) -> Unit,
-        onProgress: (Float) -> Unit,
-        onLog: (String) -> Unit,
-        onTrackSuccess: (Track) -> Unit,
-        onTrackFailed: (Track) -> Unit,
-    ): String {
-        val downloader = Downloader(this)
-        var done = 0
-        var failed = 0
-
-        for ((index, track) in tracks.withIndex()) {
-            val label = track.baseName()
-
-            // Ожидание, если нажата «Пауза»
-            while (isPausedFlag && !isCancelledFlag) {
-                onStatus("Пауза (${index + 1} из ${tracks.size}): $label")
-                delay(250)
-            }
-            if (isCancelledFlag) {
-                return "Остановлено: скачано $done из ${tracks.size}"
-            }
-
-            var downloaded = false
-            var lastError = ""
-            var attempt = 0
-            val maxAttempts = 3
-
-            while (attempt < maxAttempts && !downloaded && !isCancelledFlag) {
-                // Если паузу нажали во время обрыва связи, ждём её снятия перед повтором
-                while (isPausedFlag && !isCancelledFlag) {
-                    onStatus("Пауза (${index + 1} из ${tracks.size}): $label")
-                    delay(250)
-                }
-                if (isCancelledFlag) break
-
-                attempt++
-                val attemptSuffix = if (attempt > 1) " (попытка $attempt/$maxAttempts)" else ""
-                onStatus("${index + 1} из ${tracks.size}: $label$attemptSuffix")
-
-                try {
-                    val res = downloader.downloadTrack(
-                        track, token, quality, nativeFlac, lyrics,
-                        onBytes = { read, total ->
-                            val base = index.toFloat() / tracks.size
-                            val step = if (total > 0) (read.toFloat() / total) / tracks.size else 0f
-                            onProgress(base + step)
-                        }
-                    )
-                    downloaded = true
-                    done++
-                    onTrackSuccess(track)
-                    onLog("✓ ${res.fileName}")
-                } catch (e: OutOfMemoryError) {
-                    lastError = "не хватило памяти телефона"
-                    break
-                } catch (e: Exception) {
-                    lastError = e.message ?: e.toString()
-                    // Если паузу нажали прямо во время загрузки и интернет отключили — не тратим попытки,
-                    // ждём снятия паузы и повторяем этот же трек
-                    if (isPausedFlag) {
-                        attempt--
-                        while (isPausedFlag && !isCancelledFlag) {
-                            onStatus("Пауза (${index + 1} из ${tracks.size}): $label")
-                            delay(250)
-                        }
-                    } else if (attempt < maxAttempts && !isCancelledFlag) {
-                        delay(1500)
-                    }
-                }
-            }
-
-            if (isCancelledFlag) {
-                return "Остановлено: скачано $done из ${tracks.size}"
-            }
-
-            if (!downloaded) {
-                failed++
-                onTrackFailed(track)
-                onLog("✗ $label — $lastError")
-            }
-            onProgress((index + 1).toFloat() / tracks.size)
-        }
-
-        return if (failed == 0) "Готово: скачано $done из ${tracks.size}"
-        else "Скачано $done из ${tracks.size}, с ошибкой: $failed"
-    }
-
-    /** Из текста «Поделиться» вытаскиваем именно адрес. */
     private fun extractUrl(text: String): String {
         if (text.isBlank()) return ""
         return Regex("https?://\\S+").find(text)?.value ?: ""
