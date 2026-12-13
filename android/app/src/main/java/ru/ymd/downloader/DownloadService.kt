@@ -102,7 +102,7 @@ class DownloadService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ymd:DownloadWakeLock")?.apply {
                 setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L) // до 6 часов
+                acquire(6 * 60 * 60 * 1000L)
             }
         } catch (_: Exception) {}
 
@@ -160,6 +160,14 @@ class DownloadService : Service() {
         }
     }
 
+    private fun formatSkipReason(foundFolder: String, targetFolder: String): String {
+        return when {
+            foundFolder == targetFolder -> "уже в этой папке"
+            foundFolder.isEmpty() -> "уже в общей папке"
+            else -> "уже в папке «$foundFolder»"
+        }
+    }
+
     private suspend fun runQueue() {
         acquireLocks()
         val settings = Settings(this)
@@ -173,9 +181,17 @@ class DownloadService : Service() {
         val tracks = DownloadState.queueTracks
         val batchTitle = DownloadState.queueTitle
         val isCollection = DownloadState.queueIsCollection
+        val targetFolder = if (isCollection) TrackBatch.sanitizeFolder(batchTitle) else ""
 
+        DownloadState.updateStatus("Проверяю уже скачанные треки по папкам…")
         val downloader = Downloader(this)
-        val savedFilesForM3u = mutableListOf<String>()
+        downloader.refreshIndex()
+
+        if (targetFolder.isNotEmpty() && !DownloadState.queueIsRetry) {
+            DownloadState.addLog("📁 Папка сборки: MusicDownloader/$targetFolder")
+        }
+
+        val savedPathsForM3u = mutableListOf<String>()
 
         var done = 0
         var skipped = 0
@@ -189,15 +205,16 @@ class DownloadService : Service() {
                 waitIfPausedOrNoWifi(index, tracks.size, label)
                 if (DownloadState.isCancelledFlag) break
 
-                // 1. Быстрый пропуск уже скачанных треков без расхода трафика
+                // 1. Быстрый пропуск по ВСЕМ папкам внутри Music/MusicDownloader
                 if (fastSkip) {
-                    val existing = downloader.findExistingTrackFile(track, quality)
+                    val existing = downloader.findExistingTrackAnywhere(track, quality)
                     if (existing != null) {
                         done++
                         skipped++
-                        savedFilesForM3u.add(existing.fileName)
+                        savedPathsForM3u.add(existing.relativePath)
                         DownloadState.markTrackSuccess(track)
-                        DownloadState.addLog("↷ ${existing.fileName} (уже скачан)")
+                        val reason = formatSkipReason(existing.existingFolder ?: "", targetFolder)
+                        DownloadState.addLog("↷ ${existing.fileName} ($reason)")
                         val p = (index + 1).toFloat() / tracks.size
                         DownloadState.updateProgress(p)
                         currentProgressPercent = (p * 100).toInt()
@@ -205,7 +222,7 @@ class DownloadService : Service() {
                     }
                 }
 
-                // 2. Скачивание с автоповтором до 3 попыток при обрывах связи
+                // 2. Скачивание уникального трека в папку плейлиста (с 3 попытками при сбоях)
                 var downloaded = false
                 var lastError = ""
                 var attempt = 0
@@ -229,7 +246,12 @@ class DownloadService : Service() {
 
                     try {
                         val res = downloader.downloadTrack(
-                            track, token, quality, nativeFlac, lyrics,
+                            track = track,
+                            token = token,
+                            quality = quality,
+                            wantNativeFlac = nativeFlac,
+                            wantLyrics = lyrics,
+                            targetFolder = targetFolder,
                             onBytes = { read, totalBytes ->
                                 val base = index.toFloat() / tracks.size
                                 val step = if (totalBytes > 0) (read.toFloat() / totalBytes) / tracks.size else 0f
@@ -245,9 +267,15 @@ class DownloadService : Service() {
                         )
                         downloaded = true
                         done++
-                        savedFilesForM3u.add(res.fileName)
+                        savedPathsForM3u.add(res.relativePath)
                         DownloadState.markTrackSuccess(track)
-                        DownloadState.addLog("✓ ${res.fileName}")
+                        if (res.existingFolder != null) {
+                            skipped++
+                            val reason = formatSkipReason(res.existingFolder, targetFolder)
+                            DownloadState.addLog("↷ ${res.fileName} ($reason)")
+                        } else {
+                            DownloadState.addLog("✓ ${res.fileName}")
+                        }
                     } catch (e: OutOfMemoryError) {
                         lastError = "не хватило памяти телефона"
                         break
@@ -277,23 +305,24 @@ class DownloadService : Service() {
                 currentProgressPercent = (p * 100).toInt()
             }
 
-            // 3. Сохранение плейлиста .m3u при необходимости
-            if (createM3u && isCollection && !DownloadState.queueIsRetry && savedFilesForM3u.isNotEmpty()) {
-                val m3u = downloader.saveM3uPlaylist(batchTitle, savedFilesForM3u)
+            // 3. Сохранение плейлиста .m3u в корне Music/MusicDownloader со ссылками на все папки
+            if (createM3u && isCollection && !DownloadState.queueIsRetry && savedPathsForM3u.isNotEmpty()) {
+                val m3u = downloader.saveM3uPlaylist(batchTitle, savedPathsForM3u)
                 if (m3u != null) {
                     DownloadState.addLog("♫ Создан плейлист: $m3u")
                 }
             }
 
+            val newDownloaded = done - skipped
             val summary = when {
                 DownloadState.isCancelledFlag ->
-                    "Остановлено: готово $done из ${tracks.size}"
+                    "Остановлено: новых $newDownloaded, пропущено $skipped из ${tracks.size}"
                 failed == 0 && skipped > 0 ->
-                    "Готово: $done из ${tracks.size} (пропущено дублей: $skipped)"
+                    "Готово: новых $newDownloaded, пропущено дублей $skipped"
                 failed == 0 ->
-                    "Готово: скачано $done из ${tracks.size}"
+                    "Готово: скачано $newDownloaded из ${tracks.size}"
                 else ->
-                    "Готово: $done из ${tracks.size}, с ошибкой: $failed"
+                    "Готово: новых $newDownloaded, пропущено $skipped, ошибок: $failed"
             }
 
             DownloadState.finishQueue(summary)
