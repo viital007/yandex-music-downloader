@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,7 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -30,6 +33,9 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val Bg = Color(0xFF0D0D1A)
 private val Bg2 = Color(0xFF1A1A2E)
@@ -44,6 +50,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
+        HistoryManager.ensureLoaded(this)
 
         val shared = if (intent?.action == Intent.ACTION_SEND)
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty() else ""
@@ -81,6 +88,8 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Screen(sharedUrl: String) {
         val context = LocalContext.current
+        val clipboard = LocalClipboardManager.current
+
         var token by remember { mutableStateOf(settings.token) }
         var url by remember { mutableStateOf(extractUrl(sharedUrl)) }
         var quality by remember { mutableStateOf(settings.quality) }
@@ -92,23 +101,51 @@ class MainActivity : ComponentActivity() {
         var createM3u by remember { mutableStateOf(settings.createM3u) }
         var vibrateOnFinish by remember { mutableStateOf(settings.vibrateOnFinish) }
 
-        var fetchingList by remember { mutableStateOf(false) }
         var onlyErrorsLog by remember { mutableStateOf(false) }
+        var showHistory by remember { mutableStateOf(false) }
+        var historySearch by remember { mutableStateOf("") }
+
         var freeSpaceMb by remember { mutableStateOf(Downloader.getFreeMusicSpaceMb()) }
         var update by remember { mutableStateOf<UpdateChecker.Update?>(null) }
         var audioGranted by remember { mutableStateOf(hasAudioPermission()) }
 
-        val busy = DownloadState.busy || fetchingList
+        val busy = DownloadState.busy
         val paused = DownloadState.paused
         val status = DownloadState.status
         val progress = DownloadState.progress
         val log = DownloadState.log
         val failedTracks = DownloadState.failedTracks
+        val linkQueue = DownloadState.linkQueue
+        val historyItems = HistoryManager.items
 
         val permissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) {
             audioGranted = hasAudioPermission()
+        }
+
+        val importHistoryLauncher = rememberLauncherForActivityResult(
+            object : ActivityResultContracts.OpenDocument() {
+                override fun createIntent(context: android.content.Context, input: Array<String>): Intent {
+                    val intent = super.createIntent(context, input)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val initialUri = Uri.parse(
+                            "content://com.android.externalstorage.documents/document/primary%3AMusic%2FMusicDownloader"
+                        )
+                        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
+                    }
+                    return intent
+                }
+            }
+        ) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch {
+                    val count = withContext(Dispatchers.IO) {
+                        HistoryManager.importFromUri(context, uri)
+                    }
+                    DownloadState.updateStatus("История загружена: $count записей")
+                }
+            }
         }
 
         LaunchedEffect(Unit) {
@@ -124,15 +161,48 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        fun launchService(batch: TrackBatch, isRetry: Boolean) {
+        fun startQueueService() {
             if (!hasAudioPermission()) {
                 permissionLauncher.launch(requiredPermissions())
             }
-            DownloadState.prepareQueue(batch, isRetry)
+            DownloadState.startQueueSession()
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = DownloadService.ACTION_START
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startRetryService() {
+            if (!hasAudioPermission()) {
+                permissionLauncher.launch(requiredPermissions())
+            }
+            DownloadState.startRetrySession(failedTracks.toList())
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = DownloadService.ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun addCurrentUrlToQueue(): Boolean {
+            val clean = extractUrl(url).ifBlank { url.trim() }
+            if (clean.isBlank()) {
+                DownloadState.updateStatus("Вставьте ссылку")
+                return false
+            }
+            if (!YandexMusic.isYandexUrl(clean)) {
+                DownloadState.updateStatus("Это не ссылка на Яндекс.Музыку")
+                return false
+            }
+            val knownTitle = historyItems.firstOrNull { it.url.equals(clean, ignoreCase = true) }?.title
+            val label = knownTitle ?: describeLinkFallback(clean)
+            val added = DownloadState.enqueueLink(clean, label)
+            url = ""
+            if (added) {
+                DownloadState.updateStatus("Добавлено в очередь (${linkQueue.size}): $label")
+            } else {
+                DownloadState.updateStatus("Эта ссылка уже есть в очереди")
+            }
+            return true
         }
 
         Column(
@@ -221,18 +291,300 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(18.dp))
 
-            // ── Ссылка ──
-            Text("Ссылка на трек, альбом, плейлист или подкаст",
-                color = Color.White, fontWeight = FontWeight.SemiBold)
+            // ── Ссылка + кнопка История ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "Ссылка на трек, альбом, плейлист или подкаст",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = showHistory,
+                    onClick = { showHistory = !showHistory },
+                    label = {
+                        Text(
+                            "История (${historyItems.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Bg2,
+                        labelColor = Yellow,
+                        selectedContainerColor = Yellow,
+                        selectedLabelColor = Bg,
+                    )
+                )
+            }
             Spacer(Modifier.height(6.dp))
             OutlinedTextField(
                 value = url,
                 onValueChange = { url = it },
                 placeholder = { Text("https://music.yandex.ru/...", color = TextGrey) },
                 singleLine = true,
+                trailingIcon = if (url.isNotEmpty()) {
+                    {
+                        TextButton(onClick = { url = "" }) {
+                            Text("✕", color = TextGrey, fontSize = 14.sp)
+                        }
+                    }
+                } else null,
                 modifier = Modifier.fillMaxWidth(),
                 colors = fieldColors(),
             )
+
+            // ── Кнопки быстрой вставки и добавления в очередь ──
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        val clipRaw = clipboard.getText()?.text.orEmpty()
+                        val extracted = extractUrl(clipRaw).ifBlank { clipRaw.trim() }
+                        if (extracted.isNotBlank()) {
+                            url = extracted
+                            DownloadState.updateStatus("Новая ссылка вставлена из буфера")
+                        } else {
+                            DownloadState.updateStatus("Буфер обмена пуст")
+                        }
+                    },
+                    modifier = Modifier.weight(1f).height(42.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Bg2)
+                ) {
+                    Text("Вставить из буфера", color = Color.White, fontSize = 13.sp)
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                Button(
+                    onClick = { addCurrentUrlToQueue() },
+                    modifier = Modifier.height(42.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Bg2)
+                ) {
+                    Text("+ В очередь", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+
+            // ── Список очереди ссылок ──
+            if (linkQueue.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF11111D))
+                        .padding(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Очередь на скачивание (${linkQueue.size})",
+                            color = Yellow,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                        TextButton(
+                            onClick = { DownloadState.clearLinkQueue() },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text("Очистить", color = TextGrey, fontSize = 11.sp)
+                        }
+                    }
+
+                    linkQueue.forEachIndexed { idx, item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .background(Bg2)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${idx + 1}. ${item.label}",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    item.url,
+                                    color = TextGrey,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1
+                                )
+                            }
+                            TextButton(
+                                onClick = { DownloadState.removeQueuedLink(item.url) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("✕", color = Color(0xFFFF7A7A), fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Панель истории сборок и ссылок ──
+            if (showHistory) {
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF11111D))
+                        .padding(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "История сборок",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                        TextButton(
+                            onClick = { importHistoryLauncher.launch(arrayOf("*/*")) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Загрузить history.json", color = Yellow, fontSize = 11.sp)
+                        }
+                    }
+
+                    if (historyItems.size > 4) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = historySearch,
+                            onValueChange = { historySearch = it },
+                            placeholder = { Text("Поиск по названию или ссылке…", color = TextGrey, fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = fieldColors(),
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    val filteredHistory = if (historySearch.isBlank()) {
+                        historyItems
+                    } else {
+                        val q = historySearch.trim().lowercase()
+                        historyItems.filter {
+                            it.title.lowercase().contains(q) || it.url.lowercase().contains(q)
+                        }
+                    }
+
+                    if (filteredHistory.isEmpty()) {
+                        Text(
+                            "История пока пуста. Если вы переустановили приложение, нажмите «Загрузить history.json» выше и выберите файл в папке Music/MusicDownloader.",
+                            color = TextGrey,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    } else {
+                        val dateFmt = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            filteredHistory.forEach { item ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                        .background(Bg2)
+                                        .padding(10.dp)
+                                ) {
+                                    Text(
+                                        item.title,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                    val dateStr = if (item.timestamp > 0) dateFmt.format(Date(item.timestamp)) else ""
+                                    val meta = listOfNotNull(
+                                        dateStr.takeIf { it.isNotEmpty() },
+                                        item.summary.takeIf { it.isNotEmpty() }
+                                    ).joinToString(" · ")
+                                    if (meta.isNotEmpty()) {
+                                        Text(
+                                            meta,
+                                            color = TextGrey,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        )
+                                    }
+                                    Text(
+                                        item.url,
+                                        color = Color(0xFF9ECBFF),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.padding(top = 3.dp)
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Button(
+                                            onClick = {
+                                                url = item.url
+                                                showHistory = false
+                                                DownloadState.updateStatus("Выбрано: ${item.title}")
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Yellow)
+                                        ) {
+                                            Text("Вставить", color = Bg, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                val added = DownloadState.enqueueLink(item.url, item.title)
+                                                DownloadState.updateStatus(
+                                                    if (added) "Добавлено в очередь (${linkQueue.size}): ${item.title}"
+                                                    else "Уже в очереди: ${item.title}"
+                                                )
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Bg)
+                                        ) {
+                                            Text("+ В очередь", color = Yellow, fontSize = 11.sp)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                clipboard.setText(AnnotatedString(item.url))
+                                                DownloadState.updateStatus("Ссылка скопирована")
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Bg)
+                                        ) {
+                                            Text("Копия", color = Color.White, fontSize = 11.sp)
+                                        }
+                                        TextButton(
+                                            onClick = { HistoryManager.remove(context, item.url) },
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(32.dp)
+                                        ) {
+                                            Text("✕", color = Color(0xFFFF7A7A), fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             Spacer(Modifier.height(16.dp))
 
@@ -277,54 +629,43 @@ class MainActivity : ComponentActivity() {
 
             // ── Кнопки управления загрузкой ──
             if (!busy) {
+                val hasInputUrl = url.trim().isNotBlank()
+                val totalToRun = linkQueue.size + if (hasInputUrl) 1 else 0
+                val mainBtnLabel = when {
+                    linkQueue.isNotEmpty() -> "Скачать очередь ($totalToRun)"
+                    else -> "Скачать"
+                }
+
                 Button(
                     onClick = {
-                        val link = url.trim()
-                        if (link.isBlank()) { DownloadState.updateStatus("Вставьте ссылку"); return@Button }
-                        if (token.isBlank()) { DownloadState.updateStatus("Сначала сохраните токен"); return@Button }
-
-                        fetchingList = true
-                        DownloadState.updateStatus("Получаю список треков…")
-
-                        lifecycleScope.launch {
-                            try {
-                                val batch = withContext(Dispatchers.IO) {
-                                    if (!YandexMusic.isYandexUrl(link)) {
-                                        throw Exception("Это не ссылка на Яндекс.Музыку")
-                                    }
-                                    val parsed = YandexMusic.parseUrl(link)
-                                        ?: throw Exception("Не удалось разобрать ссылку")
-                                    val b = YandexMusic.fetchBatch(parsed, token)
-                                    if (b.tracks.isEmpty()) throw Exception("Треки не найдены")
-                                    b
-                                }
-                                fetchingList = false
-                                launchService(batch, isRetry = false)
-                            } catch (e: Exception) {
-                                fetchingList = false
-                                val msg = "Ошибка: " + (e.message ?: e.toString())
-                                DownloadState.updateStatus(msg)
-                                DownloadState.addLog(msg, isError = true)
-                            }
+                        if (token.isBlank()) {
+                            DownloadState.updateStatus("Сначала сохраните токен")
+                            return@Button
                         }
+                        if (hasInputUrl) {
+                            if (!addCurrentUrlToQueue()) return@Button
+                        }
+                        if (linkQueue.isEmpty()) {
+                            DownloadState.updateStatus("Вставьте ссылку или добавьте в очередь")
+                            return@Button
+                        }
+                        startQueueService()
                     },
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Yellow)
                 ) {
-                    Text("Скачать", color = Bg, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(mainBtnLabel, color = Bg, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 }
 
                 if (failedTracks.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = {
-                            if (token.isBlank()) { DownloadState.updateStatus("Сначала сохраните токен"); return@Button }
-                            val retryBatch = TrackBatch(
-                                title = DownloadState.queueTitle,
-                                tracks = failedTracks.toList(),
-                                isCollection = DownloadState.queueIsCollection
-                            )
-                            launchService(retryBatch, isRetry = true)
+                            if (token.isBlank()) {
+                                DownloadState.updateStatus("Сначала сохраните токен")
+                                return@Button
+                            }
+                            startRetryService()
                         },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Bg2)
@@ -349,7 +690,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         },
-                        enabled = !fetchingList,
                         modifier = Modifier.weight(1f).height(52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Yellow)
                     ) {
@@ -374,7 +714,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         },
-                        enabled = !fetchingList,
                         modifier = Modifier.height(52.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = RedBtn)
                     ) {
@@ -468,6 +807,18 @@ class MainActivity : ComponentActivity() {
     private fun extractUrl(text: String): String {
         if (text.isBlank()) return ""
         return Regex("https?://\\S+").find(text)?.value ?: ""
+    }
+
+    private fun describeLinkFallback(url: String): String {
+        return when (val parsed = YandexMusic.parseUrl(url)) {
+            is YmLink.AlbumLink -> "Альбом / подкаст #${parsed.albumId}"
+            is YmLink.TrackLink -> "Трек #${parsed.trackId}"
+            is YmLink.PlaylistLink -> {
+                val id = parsed.uuid ?: parsed.kinds ?: ""
+                if (id.isNotEmpty()) "Плейлист (${id.take(10)})" else "Плейлист"
+            }
+            null -> url.take(40)
+        }
     }
 
     @Composable
