@@ -6,10 +6,6 @@ import java.net.URLEncoder
 
 /**
  * Клиент API Яндекс.Музыки.
- *
- * Логика повторяет проверенную реализацию из расширения и десктопа:
- * FLAC берётся через /get-file-info (поток зашифрован AES-CTR), MP3 — через
- * старый /download-info с MD5-подписью ссылки.
  */
 object YandexMusic {
 
@@ -39,7 +35,6 @@ object YandexMusic {
         Regex("/album/(\\d+)").find(path)?.let {
             return YmLink.AlbumLink(it.groupValues[1])
         }
-        // Подкасты: шоу = альбом, эпизод = трек
         Regex("/podcast/(\\d+)/episode/(\\d+)").find(path)?.let {
             return YmLink.TrackLink(it.groupValues[2], it.groupValues[1])
         }
@@ -49,7 +44,6 @@ object YandexMusic {
         Regex("/users/([^/]+)/playlists/(\\d+)").find(path)?.let {
             return YmLink.PlaylistLink(it.groupValues[1], it.groupValues[2], null)
         }
-        // UUID-плейлисты, в том числе с префиксом вида lk.
         Regex("/playlists/((?:[a-z]{1,4}\\.)?[a-f0-9-]{32,40})", RegexOption.IGNORE_CASE)
             .find(path)?.let {
                 return YmLink.PlaylistLink(null, null, it.groupValues[1])
@@ -90,7 +84,6 @@ object YandexMusic {
             trackId = t.optString("id").ifBlank { t.optString("realId") },
             albumId = album.optString("id", defaultAlbumId),
             title = t.optString("title", ""),
-            // У эпизодов подкастов artists пустой — подставляем название шоу
             artist = artists.ifBlank { albumTitle },
             album = albumTitle,
             albumArtist = names(album.optJSONArray("artists")),
@@ -110,10 +103,11 @@ object YandexMusic {
         return Track(trackId = trackId, albumId = albumId ?: "")
     }
 
-    fun fetchAlbumTracks(albumId: String, token: String?): List<Track> {
+    fun fetchAlbumBatch(albumId: String, token: String?): TrackBatch {
         val r = result(Http.getString(API + "/albums/" + albumId + "/with-tracks", token))
+        val title = r.optString("title", "").ifBlank { "Album_$albumId" }
         val out = mutableListOf<Track>()
-        val volumes = r.optJSONArray("volumes") ?: return out
+        val volumes = r.optJSONArray("volumes") ?: return TrackBatch(title, out, isCollection = true)
         for (v in 0 until volumes.length()) {
             val vol = volumes.optJSONArray(v) ?: continue
             for (i in 0 until vol.length()) {
@@ -121,29 +115,34 @@ object YandexMusic {
                 out.add(shapeTrack(t, albumId))
             }
         }
-        return out
+        return TrackBatch(title, out, isCollection = true)
     }
 
-    fun fetchPlaylistTracks(link: YmLink.PlaylistLink, token: String?): List<Track> {
+    fun fetchPlaylistBatch(link: YmLink.PlaylistLink, token: String?): TrackBatch {
         val url = if (link.uuid != null) API + "/playlist/" + link.uuid
         else API + "/users/" + link.owner + "/playlists/" + link.kinds
         val r = result(Http.getString(url, token))
+        val title = r.optString("title", "").ifBlank { "Playlist" }
         val out = mutableListOf<Track>()
-        val tracks = r.optJSONArray("tracks") ?: return out
+        val tracks = r.optJSONArray("tracks") ?: return TrackBatch(title, out, isCollection = true)
         for (i in 0 until tracks.length()) {
             val item = tracks.optJSONObject(i) ?: continue
-            // Элемент плейлиста может быть обёрткой вида { track: { ... } }
             val t = item.optJSONObject("track") ?: item
             out.add(shapeTrack(t))
         }
-        return out
+        return TrackBatch(title, out, isCollection = true)
     }
 
-    fun listTracks(link: YmLink, token: String?): List<Track> = when (link) {
-        is YmLink.TrackLink -> listOf(fetchTrack(link.trackId, link.albumId, token))
-        is YmLink.AlbumLink -> fetchAlbumTracks(link.albumId, token)
-        is YmLink.PlaylistLink -> fetchPlaylistTracks(link, token)
+    fun fetchBatch(link: YmLink, token: String?): TrackBatch = when (link) {
+        is YmLink.TrackLink -> {
+            val t = fetchTrack(link.trackId, link.albumId, token)
+            TrackBatch(t.baseName(), listOf(t), isCollection = false)
+        }
+        is YmLink.AlbumLink -> fetchAlbumBatch(link.albumId, token)
+        is YmLink.PlaylistLink -> fetchPlaylistBatch(link, token)
     }
+
+    fun listTracks(link: YmLink, token: String?): List<Track> = fetchBatch(link, token).tracks
 
     /** Текст песни — отдаётся и без токена. */
     fun fetchLyrics(trackId: String, token: String?): String {
@@ -165,7 +164,6 @@ object YandexMusic {
 
     // ─────────────────────── Ссылка на аудио ───────────────────────
 
-    /** Новый эндпоинт — единственный путь к FLAC. Поток приходит зашифрованным. */
     private fun getFileInfoV2(trackId: String, token: String?): JSONObject? {
         val ts = System.currentTimeMillis() / 1000
         val sign = Crypto.fileInfoSign(ts, trackId, CODECS, TRANSPORTS)
@@ -178,7 +176,6 @@ object YandexMusic {
         return r.optJSONObject("downloadInfo") ?: r
     }
 
-    /** Старый путь: получаем host/path/s/ts и подписываем ссылку через MD5. */
     private fun resolveDownloadInfoUrl(infoUrl: String): String? {
         val sep = if (infoUrl.contains("?")) "&" else "?"
         val text = Http.getString(infoUrl + sep + "format=json")
@@ -193,7 +190,6 @@ object YandexMusic {
     }
 
     fun getAudioSource(track: Track, quality: Quality, token: String): AudioSource {
-        // FLAC и Авто сначала пробуют новый эндпоинт
         if (quality == Quality.FLAC || quality == Quality.AUTO) {
             try {
                 val info = getFileInfoV2(track.trackId, token)
@@ -217,11 +213,9 @@ object YandexMusic {
                     else "FLAC недоступен: " + e.message
                     throw Exception(msg)
                 }
-                // В режиме «Авто» молча уходим на MP3
             }
         }
 
-        // MP3 через /download-info
         val arr = resultArray(
             Http.getString(API + "/tracks/" + track.trackId + "/download-info", token)
         )
