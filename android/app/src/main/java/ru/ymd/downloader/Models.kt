@@ -40,7 +40,20 @@ data class TrackBatch(
     val title: String,
     val tracks: List<Track>,
     val isCollection: Boolean,
-)
+) {
+    companion object {
+        /** Очищает название плейлиста/альбома для использования в качестве имени папки. */
+        fun sanitizeFolder(raw: String): String {
+            val forbidden = "<>:\"/\\|?*"
+            val cleaned = buildString {
+                for (ch in raw) {
+                    append(if (ch.code < 0x20 || forbidden.contains(ch)) '_' else ch)
+                }
+            }
+            return cleaned.trim(' ', '.').take(80).ifEmpty { "Playlist" }
+        }
+    }
+}
 
 /** Запись в журнале загрузок. */
 data class LogEntry(
