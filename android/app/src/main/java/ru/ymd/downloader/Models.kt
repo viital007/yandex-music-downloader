@@ -55,6 +55,20 @@ data class TrackBatch(
     }
 }
 
+/** Ссылка, поставленная пользователем в очередь на скачивание. */
+data class QueuedLink(
+    val url: String,
+    val label: String,
+)
+
+/** Трек, не скачавшийся с первого раза, с сохранением его исходной папки/сборки. */
+data class FailedTrackEntry(
+    val track: Track,
+    val batchTitle: String,
+    val isCollection: Boolean,
+    val sourceUrl: String,
+)
+
 /** Запись в журнале загрузок. */
 data class LogEntry(
     val text: String,
