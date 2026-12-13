@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.concurrent.CountDownLatch
 
 /** Общее состояние фоновой загрузки, синхронизированное с интерфейсом. */
 object DownloadState {
@@ -20,7 +21,8 @@ object DownloadState {
     var progress by mutableFloatStateOf(0f)
 
     val log = mutableStateListOf<LogEntry>()
-    val failedTracks = mutableStateListOf<Track>()
+    val failedTracks = mutableStateListOf<FailedTrackEntry>()
+    val linkQueue = mutableStateListOf<QueuedLink>()
 
     @Volatile
     var isPausedFlag: Boolean = false
@@ -28,18 +30,11 @@ object DownloadState {
     @Volatile
     var isCancelledFlag: Boolean = false
 
-    // Очередь треков для запуска сервиса
     @Volatile
-    var queueTracks: List<Track> = emptyList()
+    var isRetryMode: Boolean = false
 
     @Volatile
-    var queueTitle: String = ""
-
-    @Volatile
-    var queueIsCollection: Boolean = false
-
-    @Volatile
-    var queueIsRetry: Boolean = false
+    var retryEntries: List<FailedTrackEntry> = emptyList()
 
     fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -75,25 +70,58 @@ object DownloadState {
         runOnMain { waitingForWifi = value }
     }
 
+    /** Добавляет ссылку в очередь (вызывается из UI-потока). Возвращает false, если дубль. */
+    fun enqueueLink(url: String, label: String): Boolean {
+        val clean = url.trim()
+        if (clean.isBlank()) return false
+        if (linkQueue.any { it.url.equals(clean, ignoreCase = true) }) {
+            return false
+        }
+        linkQueue.add(QueuedLink(clean, label.ifBlank { clean }))
+        return true
+    }
+
+    fun removeQueuedLink(url: String) {
+        linkQueue.removeAll { it.url.equals(url, ignoreCase = true) }
+    }
+
+    fun clearLinkQueue() {
+        linkQueue.clear()
+    }
+
+    /** Безопасно забирает первую ссылку из очереди в фоновом потоке. */
+    fun popNextLink(): QueuedLink? {
+        var result: QueuedLink? = null
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            if (linkQueue.isNotEmpty()) {
+                result = linkQueue.removeAt(0)
+            }
+            latch.countDown()
+        }
+        try {
+            latch.await()
+        } catch (_: InterruptedException) {}
+        return result
+    }
+
     fun markTrackSuccess(track: Track) {
         runOnMain {
-            failedTracks.removeAll { it.trackId == track.trackId }
+            failedTracks.removeAll { it.track.trackId == track.trackId }
         }
     }
 
-    fun markTrackFailed(track: Track) {
+    fun markTrackFailed(entry: FailedTrackEntry) {
         runOnMain {
-            if (failedTracks.none { it.trackId == track.trackId }) {
-                failedTracks.add(track)
+            if (failedTracks.none { it.track.trackId == entry.track.trackId }) {
+                failedTracks.add(entry)
             }
         }
     }
 
-    fun prepareQueue(batch: TrackBatch, isRetry: Boolean) {
-        queueTracks = batch.tracks
-        queueTitle = batch.title
-        queueIsCollection = batch.isCollection
-        queueIsRetry = isRetry
+    fun startQueueSession() {
+        isRetryMode = false
+        retryEntries = emptyList()
         isPausedFlag = false
         isCancelledFlag = false
         runOnMain {
@@ -101,16 +129,25 @@ object DownloadState {
             paused = false
             waitingForWifi = false
             progress = 0f
-            if (!isRetry) {
-                log.clear()
-                failedTracks.clear()
-            } else {
-                log.add(LogEntry("── Повторная загрузка (${batch.tracks.size} шт.) ──", isError = false))
-            }
+            log.clear()
         }
     }
 
-    fun finishQueue(finalStatus: String) {
+    fun startRetrySession(entries: List<FailedTrackEntry>) {
+        isRetryMode = true
+        retryEntries = entries
+        isPausedFlag = false
+        isCancelledFlag = false
+        runOnMain {
+            busy = true
+            paused = false
+            waitingForWifi = false
+            progress = 0f
+            log.add(LogEntry("── Повторная загрузка (${entries.size} шт.) ──", isError = false))
+        }
+    }
+
+    fun finishSession(finalStatus: String) {
         isPausedFlag = false
         runOnMain {
             busy = false
