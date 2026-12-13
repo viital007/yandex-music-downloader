@@ -43,6 +43,10 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("vibrateOnFinish", true)
         set(v) = prefs.edit().putBoolean("vibrateOnFinish", v).apply()
 
+    var historyFileUri: String
+        get() = prefs.getString("historyFileUri", "") ?: ""
+        set(v) = prefs.edit().putString("historyFileUri", v).apply()
+
     companion object {
         /** Из адреса после авторизации достаём сам токен. */
         fun extractToken(raw: String): String {
