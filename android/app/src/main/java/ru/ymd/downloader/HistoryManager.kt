@@ -138,96 +138,100 @@ object HistoryManager {
         return merged.size
     }
 
-    private fun readFromStorage(context: Context): List<HistoryItem> = synchronized(ioLock) {
-        val settings = Settings(context)
-        val resolver = context.contentResolver
+    private fun readFromStorage(context: Context): List<HistoryItem> {
+        return synchronized(ioLock) {
+            val settings = Settings(context)
+            val resolver = context.contentResolver
 
-        val savedUriStr = settings.historyFileUri
-        if (savedUriStr.isNotBlank()) {
-            try {
-                resolver.openInputStream(Uri.parse(savedUriStr))?.use { stream ->
-                    return parseJson(stream.readBytes().toString(Charsets.UTF_8))
-                }
-            } catch (_: Exception) {
-                settings.historyFileUri = ""
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val existingUri = findMediaStoreHistoryUri(context)
-            if (existingUri != null) {
+            val savedUriStr = settings.historyFileUri
+            if (savedUriStr.isNotBlank()) {
                 try {
-                    resolver.openInputStream(existingUri)?.use { stream ->
-                        settings.historyFileUri = existingUri.toString()
+                    resolver.openInputStream(Uri.parse(savedUriStr))?.use { stream ->
                         return parseJson(stream.readBytes().toString(Charsets.UTF_8))
                     }
+                } catch (_: Exception) {
+                    settings.historyFileUri = ""
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val existingUri = findMediaStoreHistoryUri(context)
+                if (existingUri != null) {
+                    try {
+                        resolver.openInputStream(existingUri)?.use { stream ->
+                            settings.historyFileUri = existingUri.toString()
+                            return parseJson(stream.readBytes().toString(Charsets.UTF_8))
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            val direct = directHistoryFile()
+            if (direct.exists() && direct.canRead()) {
+                try {
+                    return parseJson(direct.readText(Charsets.UTF_8))
                 } catch (_: Exception) {}
             }
-        }
 
-        val direct = directHistoryFile()
-        if (direct.exists() && direct.canRead()) {
-            try {
-                return parseJson(direct.readText(Charsets.UTF_8))
-            } catch (_: Exception) {}
+            emptyList()
         }
-
-        return emptyList()
     }
 
-    private fun saveToStorage(context: Context, list: List<HistoryItem>) = synchronized(ioLock) {
-        val bytes = toJson(list).toByteArray(Charsets.UTF_8)
-        val settings = Settings(context)
-        val resolver = context.contentResolver
+    private fun saveToStorage(context: Context, list: List<HistoryItem>) {
+        synchronized(ioLock) {
+            val bytes = toJson(list).toByteArray(Charsets.UTF_8)
+            val settings = Settings(context)
+            val resolver = context.contentResolver
 
-        val savedUriStr = settings.historyFileUri
-        if (savedUriStr.isNotBlank()) {
-            try {
-                val uri = Uri.parse(savedUriStr)
-                val out = resolver.openOutputStream(uri, "wt")
-                if (out != null) {
-                    out.use { it.write(bytes) }
-                    return
-                }
-            } catch (_: Exception) {
-                settings.historyFileUri = ""
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val existingUri = findMediaStoreHistoryUri(context)
-            if (existingUri != null) {
+            val savedUriStr = settings.historyFileUri
+            if (savedUriStr.isNotBlank()) {
                 try {
-                    val out = resolver.openOutputStream(existingUri, "wt")
+                    val uri = Uri.parse(savedUriStr)
+                    val out = resolver.openOutputStream(uri, "wt")
                     if (out != null) {
                         out.use { it.write(bytes) }
-                        settings.historyFileUri = existingUri.toString()
                         return
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    settings.historyFileUri = ""
+                }
             }
 
-            val filesUri = MediaStore.Files.getContentUri("external")
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, FILE_NAME)
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/MusicDownloader")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val existingUri = findMediaStoreHistoryUri(context)
+                if (existingUri != null) {
+                    try {
+                        val out = resolver.openOutputStream(existingUri, "wt")
+                        if (out != null) {
+                            out.use { it.write(bytes) }
+                            settings.historyFileUri = existingUri.toString()
+                            return
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                val filesUri = MediaStore.Files.getContentUri("external")
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, FILE_NAME)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/MusicDownloader")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val newUri = resolver.insert(filesUri, values) ?: return
+                try {
+                    resolver.openOutputStream(newUri)?.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(newUri, values, null, null)
+                    settings.historyFileUri = newUri.toString()
+                } catch (_: Throwable) {
+                    try { resolver.delete(newUri, null, null) } catch (_: Exception) {}
+                }
+            } else {
+                val file = directHistoryFile()
+                file.parentFile?.mkdirs()
+                file.writeBytes(bytes)
             }
-            val newUri = resolver.insert(filesUri, values) ?: return
-            try {
-                resolver.openOutputStream(newUri)?.use { it.write(bytes) }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(newUri, values, null, null)
-                settings.historyFileUri = newUri.toString()
-            } catch (_: Throwable) {
-                try { resolver.delete(newUri, null, null) } catch (_: Exception) {}
-            }
-        } else {
-            val file = directHistoryFile()
-            file.parentFile?.mkdirs()
-            file.writeBytes(bytes)
         }
     }
 
