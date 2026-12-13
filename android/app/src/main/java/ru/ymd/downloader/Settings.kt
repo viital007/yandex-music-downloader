@@ -27,6 +27,22 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("lyrics", false)
         set(v) = prefs.edit().putBoolean("lyrics", v).apply()
 
+    var fastSkip: Boolean
+        get() = prefs.getBoolean("fastSkip", true)
+        set(v) = prefs.edit().putBoolean("fastSkip", v).apply()
+
+    var wifiOnly: Boolean
+        get() = prefs.getBoolean("wifiOnly", false)
+        set(v) = prefs.edit().putBoolean("wifiOnly", v).apply()
+
+    var createM3u: Boolean
+        get() = prefs.getBoolean("createM3u", true)
+        set(v) = prefs.edit().putBoolean("createM3u", v).apply()
+
+    var vibrateOnFinish: Boolean
+        get() = prefs.getBoolean("vibrateOnFinish", true)
+        set(v) = prefs.edit().putBoolean("vibrateOnFinish", v).apply()
+
     companion object {
         /** Из адреса после авторизации достаём сам токен. */
         fun extractToken(raw: String): String {
