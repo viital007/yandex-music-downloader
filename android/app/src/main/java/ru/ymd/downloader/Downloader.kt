@@ -3,6 +3,7 @@ package ru.ymd.downloader
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -61,10 +62,6 @@ class Downloader(private val context: Context) {
 
     /**
      * Скачивает, расшифровывает и сохраняет трек.
-     *
-     * В памяти держим одну копию файла. FLAC бывает по 40–60 МБ, а приложению
-     * на многих телефонах дают около 192 МБ. Раньше копий было до четырёх, и
-     * длинные треки роняли приложение посреди плейлиста (issue #76).
      */
     fun save(
         source: AudioSource,
@@ -101,7 +98,6 @@ class Downloader(private val context: Context) {
                     try { FlacRemux.plan(bytes) } catch (e: FlacRemux.NotFlacMp4) { null }
                 } else null
                 if (plan != null) {
-                    // Считаем точный размер FLAC без дублирования массива в памяти
                     val counter = CountingOutputStream()
                     FlacRemux.write(bytes, plan, track, cover, counter)
                     saveToMusic("$name.flac", "audio/flac", counter.count, hasCover = cover != null) {
@@ -123,77 +119,91 @@ class Downloader(private val context: Context) {
         }
     }
 
-    /** Возвращает размер существующего файла в «Музыка/MusicDownloader» или -1, если файла нет. */
+    private fun directMusicFile(fileName: String): File {
+        @Suppress("DEPRECATION")
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+            "MusicDownloader"
+        )
+        return File(dir, fileName)
+    }
+
+    /** Возвращает размер существующего файла (и через MediaStore, и напрямую с диска) или -1. */
     private fun getExistingFileSize(fileName: String): Long {
-        val subDir = "MusicDownloader"
+        var maxSize = -1L
+
+        val direct = directMusicFile(fileName)
+        if (direct.exists()) {
+            maxSize = direct.length()
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val projection = arrayOf(MediaStore.MediaColumns.SIZE)
             val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf(fileName, "%$subDir%")
-            var maxSize = -1L
-            resolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                null
-            )?.use { cursor ->
-                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                while (cursor.moveToNext()) {
-                    if (sizeIdx >= 0) {
-                        val size = cursor.getLong(sizeIdx)
-                        if (size > maxSize) maxSize = size
+            val selectionArgs = arrayOf(fileName, "%MusicDownloader%")
+            try {
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    null
+                )?.use { cursor ->
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    while (cursor.moveToNext()) {
+                        if (sizeIdx >= 0) {
+                            val size = cursor.getLong(sizeIdx)
+                            if (size > maxSize) maxSize = size
+                        }
                     }
                 }
-            }
-            return maxSize
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                subDir
-            )
-            val file = File(dir, fileName)
-            return if (file.exists()) file.length() else -1L
+            } catch (_: Exception) {}
         }
+        return maxSize
     }
 
-    /** Удаляет существующий недокачанный/несовпадающий файл, чтобы не появлялись дубли с (1). */
-    private fun deleteExistingFile(fileName: String) {
-        val subDir = "MusicDownloader"
+    /** Пытается удалить старый недокачанный файл и возвращает его Uri, если удалить не удалось. */
+    private fun tryDeleteExistingFile(fileName: String): Uri? {
+        var leftoverUri: Uri? = null
+
+        val direct = directMusicFile(fileName)
+        if (direct.exists()) {
+            try { direct.delete() } catch (_: Exception) {}
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val projection = arrayOf(MediaStore.MediaColumns._ID)
             val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf(fileName, "%$subDir%")
-            resolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                null
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
-                while (cursor.moveToNext()) {
-                    if (idIdx >= 0) {
-                        val id = cursor.getLong(idIdx)
-                        val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                        try {
-                            resolver.delete(uri, null, null)
-                        } catch (_: Exception) {}
+            val selectionArgs = arrayOf(fileName, "%MusicDownloader%")
+            try {
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    while (cursor.moveToNext()) {
+                        if (idIdx >= 0) {
+                            val id = cursor.getLong(idIdx)
+                            val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                            val deleted = try {
+                                resolver.delete(uri, null, null) > 0
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!deleted && leftoverUri == null) {
+                                leftoverUri = uri
+                            }
+                        }
                     }
                 }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                subDir
-            )
-            val file = File(dir, fileName)
-            if (file.exists()) file.delete()
+            } catch (_: Exception) {}
         }
+        return leftoverUri
     }
 
     /** Сохранение в общую папку «Музыка/MusicDownloader». */
@@ -208,20 +218,35 @@ class Downloader(private val context: Context) {
         val alreadyComplete = if (hasCover) {
             existingSize == expectedSize && expectedSize > 0
         } else {
-            // Если обложка в этот раз не загрузилась, но файл на диске уже полный (с обложкой) — не затираем его
             existingSize >= expectedSize && expectedSize > 0
         }
 
         if (alreadyComplete) {
             return Result(fileName, fileName.substringAfterLast('.'))
-        } else if (existingSize >= 0) {
-            // Файл есть, но он недокачан (включая 0 байт) или без обложки — удаляем, чтобы записать без (1)
-            deleteExistingFile(fileName)
+        }
+
+        var existingUri: Uri? = null
+        if (existingSize >= 0) {
+            existingUri = tryDeleteExistingFile(fileName)
         }
 
         val subDir = "MusicDownloader"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+
+            // Если старый битый файл от прошлой установки нельзя удалить по правилам Android 11+,
+            // пробуем перезаписать его содержимое поверх по старому Uri, чтобы не создавать (1)
+            if (existingUri != null) {
+                try {
+                    val out = resolver.openOutputStream(existingUri, "wt")
+                    if (out != null) {
+                        BufferedOutputStream(out, 256 * 1024).use(write)
+                        return Result(fileName, fileName.substringAfterLast('.'))
+                    }
+                } catch (_: Exception) {}
+            }
+
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -231,14 +256,12 @@ class Downloader(private val context: Context) {
                 )
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
                 ?: throw Exception("Не удалось создать файл в папке «Музыка»")
             try {
                 val out = resolver.openOutputStream(uri) ?: throw Exception("Не удалось записать файл")
                 BufferedOutputStream(out, 256 * 1024).use(write)
             } catch (e: Throwable) {
-                // Недописанный файл не оставляем
                 resolver.delete(uri, null, null)
                 throw e
             }
@@ -246,13 +269,8 @@ class Downloader(private val context: Context) {
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
         } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                subDir
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val file = File(dir, fileName)
+            val file = directMusicFile(fileName)
+            file.parentFile?.mkdirs()
             try {
                 BufferedOutputStream(file.outputStream(), 256 * 1024).use(write)
             } catch (e: Throwable) {
