@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
                     colors = ButtonDefaults.buttonColors(containerColor = RedBtn)
                 ) {
                     Text(
-                        "Разрешить доступ к аудио (защита от дублей)",
+                        "Разрешить доступ к аудио (поиск по всем папкам)",
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -260,7 +260,7 @@ class MainActivity : ComponentActivity() {
             CheckRow("Сохранять текст песни", lyrics) {
                 lyrics = it; settings.lyrics = it
             }
-            CheckRow("Быстрый пропуск уже скачанных (экономит трафик)", fastSkip) {
+            CheckRow("Быстрый пропуск уже скачанных (по всем папкам)", fastSkip) {
                 fastSkip = it; settings.fastSkip = it
             }
             CheckRow("Только по Wi-Fi (автопауза при обрыве)", wifiOnly) {
@@ -322,7 +322,7 @@ class MainActivity : ComponentActivity() {
                             val retryBatch = TrackBatch(
                                 title = DownloadState.queueTitle,
                                 tracks = failedTracks.toList(),
-                                isCollection = false
+                                isCollection = DownloadState.queueIsCollection
                             )
                             launchService(retryBatch, isRetry = true)
                         },
@@ -453,7 +453,7 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(24.dp))
             val freeText = if (freeSpaceMb >= 0) " · Свободно: ${freeSpaceMb / 1024} ГБ (${freeSpaceMb} МБ)" else ""
             Text(
-                "Файлы сохраняются в Музыка/MusicDownloader$freeText",
+                "Плейлисты сохраняются в отдельные папки внутри Музыка/MusicDownloader$freeText",
                 color = TextGrey,
                 fontSize = 11.sp
             )
