@@ -89,13 +89,14 @@ object DownloadState {
         linkQueue.clear()
     }
 
-    /** Безопасно забирает первую ссылку из очереди в фоновом потоке. */
-    fun popNextLink(): QueuedLink? {
-        var result: QueuedLink? = null
+    /** Безопасно забирает первую ссылку из очереди и возвращает её вместе с остатком. */
+    fun popNextLink(): Pair<QueuedLink, Int>? {
+        var result: Pair<QueuedLink, Int>? = null
         val latch = CountDownLatch(1)
         mainHandler.post {
             if (linkQueue.isNotEmpty()) {
-                result = linkQueue.removeAt(0)
+                val item = linkQueue.removeAt(0)
+                result = Pair(item, linkQueue.size)
             }
             latch.countDown()
         }
