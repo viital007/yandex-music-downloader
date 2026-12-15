@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.io.File
+import java.util.Locale
 
 data class LocalAudioTrack(
     val mediaId: Long,
@@ -112,7 +113,7 @@ object AudioPlayerManager {
      * Слушатель аудиофокуса:
      * - При запуске Яндекс.Музыки / YouTube (AUDIOFOCUS_LOSS) сразу ставит на паузу.
      * - При подсказках навигатора слегка приглушает громкость и возвращает обратно.
-     * - Не конфликтует со встроенным голосовым управлением.
+     * - Игнорирует локальный перехват фокуса нашим же голосовым распознавателем, чтобы «дальше» не ставило паузу.
      */
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -124,7 +125,7 @@ object AudioPlayerManager {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (!VoiceControlManager.isListening && AudioPlayerManager.isPlaying) {
+                if (!VoiceControlManager.isSessionActive && AudioPlayerManager.isPlaying) {
                     try {
                         mediaPlayer?.pause()
                         AudioPlayerManager.isPlaying = false
@@ -134,9 +135,11 @@ object AudioPlayerManager {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                try {
-                    mediaPlayer?.setVolume(0.28f, 0.28f)
-                } catch (_: Exception) {}
+                if (!VoiceControlManager.isSessionActive) {
+                    try {
+                        mediaPlayer?.setVolume(0.28f, 0.28f)
+                    } catch (_: Exception) {}
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 try {
@@ -164,12 +167,12 @@ object AudioPlayerManager {
                     if (d > 0) durationMs = d
                 } catch (_: Exception) {}
             }
-            mainHandler.postDelayed(this, 300L)
+            mainHandler.postDelayed(this, 250L)
         }
     }
 
     init {
-        mainHandler.postDelayed(progressTicker, 300L)
+        mainHandler.postDelayed(progressTicker, 250L)
     }
 
     /** Проверяет, выдано ли постоянное разрешение на удаление файлов без запросов Android. */
@@ -460,7 +463,7 @@ object AudioPlayerManager {
             mp.prepareAsync()
             mediaPlayer = mp
             updateMediaSessionState()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             AudioPlayerManager.isPlaying = false
             playerNotice = "Не удалось открыть трек"
             updateMediaSessionState()
@@ -518,6 +521,51 @@ object AudioPlayerManager {
         updateMediaSessionState()
     }
 
+    /** Возвращает размер следующего умного шага перемотки в секундах (20 -> 20 -> 10). */
+    fun nextSmartSeekStepSec(): Int {
+        return when {
+            positionMs < 18_000L -> 20
+            positionMs < 38_000L -> 20
+            else -> 10
+        }
+    }
+
+    /**
+     * Умная промотка для быстрой оценки трека:
+     * 1-я промотка (начало трека): +20 сек (к началу куплета)
+     * 2-я промотка (до 38-й сек): +20 сек (к припеву)
+     * Далее: по +10 сек
+     */
+    fun smartForwardSeek(context: Context) {
+        if (currentTrack() == null) return
+        val total = durationMs.coerceAtLeast(1L)
+        if (total <= 5_000L) {
+            next(context)
+            return
+        }
+
+        val stepSec = nextSmartSeekStepSec()
+        val target = positionMs + stepSec * 1000L
+
+        if (target >= total - 4_000L) {
+            if (positionMs >= total - 6_000L) {
+                next(context)
+            } else {
+                val endTarget = (total - 4_000L).coerceAtLeast(0L)
+                seekTo(endTarget)
+                playerNotice = "⏩ Конец трека → ${formatMinSec(endTarget)}"
+            }
+        } else {
+            seekTo(target)
+            playerNotice = "⏩ +${stepSec}с → ${formatMinSec(target)}"
+        }
+    }
+
+    private fun formatMinSec(ms: Long): String {
+        val s = (ms / 1000L).coerceAtLeast(0L)
+        return String.format(Locale.US, "%02d:%02d", s / 60L, s % 60L)
+    }
+
     fun next(context: Context) {
         commitPendingDeleteImmediately(context)
         if (currentPlaylist.isEmpty()) return
@@ -537,7 +585,7 @@ object AudioPlayerManager {
     }
 
     /**
-     * Нажатие на большую кнопку «Удалить» (или голосовая команда «удалить» / «отмена»):
+     * Нажатие на большую кнопку «Удалить» (или голосовая команда «удали» / «отмена»):
      * 1) Сразу переключает плеер на следующую песню.
      * 2) Запускает 4-секундный таймер отмены (при отмене возвращает удаляемую песню).
      */
@@ -707,7 +755,7 @@ object AudioPlayerManager {
         mediaPlayer = null
     }
 
-    /** Извлекает обложку и средний цвет превьюшки в фоновом потоке (максимально легковесно). */
+    /** Извлекает обложку и средний цвет превьюшки в фоновом потоке. */
     private fun loadArtworkAsync(context: Context, track: LocalAudioTrack) {
         val uriKey = track.uri.toString()
         if (uriKey == lastLoadedArtUri) return
