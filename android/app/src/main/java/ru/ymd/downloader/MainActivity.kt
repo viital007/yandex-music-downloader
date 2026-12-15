@@ -1,31 +1,43 @@
 package ru.ymd.downloader
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -51,15 +63,45 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         HistoryManager.ensureLoaded(this)
+        DeletedTracksManager.ensureLoaded(this)
 
         val shared = if (intent?.action == Intent.ACTION_SEND)
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty() else ""
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Yellow, background = Bg)) {
-                Screen(shared)
+                MainRoot(shared)
             }
         }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (AudioPlayerManager.isPlayerScreenOpen || AudioPlayerManager.isPlaying) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    AudioPlayerManager.togglePlayPause(this)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    if (!AudioPlayerManager.isPlaying) AudioPlayerManager.togglePlayPause(this)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    AudioPlayerManager.pause()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    AudioPlayerManager.next(this)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    AudioPlayerManager.prev(this)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun requiredPermissions(): Array<String> {
@@ -86,7 +128,555 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Screen(sharedUrl: String) {
+    private fun MainRoot(sharedUrl: String) {
+        val context = LocalContext.current
+        var playerTab by remember { mutableStateOf(false) }
+
+        val systemDeleteLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { res ->
+            AudioPlayerManager.onSystemDeleteResult(context, res.resultCode == Activity.RESULT_OK)
+        }
+
+        val sender = AudioPlayerManager.pendingSystemDeleteSender
+        LaunchedEffect(sender) {
+            if (sender != null) {
+                try {
+                    systemDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                } catch (_: Exception) {
+                    AudioPlayerManager.onSystemDeleteResult(context, false)
+                }
+            }
+        }
+
+        LaunchedEffect(playerTab) {
+            AudioPlayerManager.isPlayerScreenOpen = playerTab
+            if (playerTab) {
+                AudioPlayerManager.refreshLibrary(context, keepCurrentTrack = true)
+            }
+        }
+
+        if (playerTab) {
+            PlayerScreen(onBackToDownloader = { playerTab = false })
+        } else {
+            DownloaderScreen(
+                sharedUrl = sharedUrl,
+                onOpenPlayer = { playerTab = true }
+            )
+        }
+    }
+
+    @Composable
+    private fun PlayerScreen(onBackToDownloader: () -> Unit) {
+        val context = LocalContext.current
+        val track = AudioPlayerManager.currentTrack()
+        val isPlaying = AudioPlayerManager.isPlaying
+        val positionMs = AudioPlayerManager.positionMs
+        val durationMs = AudioPlayerManager.durationMs
+        val cover = AudioPlayerManager.coverBitmap
+        val ambient = AudioPlayerManager.ambientColor
+        val pendingDel = AudioPlayerManager.pendingDeleteTrack
+        val delSec = AudioPlayerManager.deleteCountdownSec
+        val deletedList = DeletedTracksManager.items
+
+        var showFolderPicker by remember { mutableStateOf(false) }
+        var showDeletedList by remember { mutableStateOf(false) }
+        var deletedSearch by remember { mutableStateOf("") }
+        var isDraggingSlider by remember { mutableStateOf(false) }
+        var dragSliderPos by remember { mutableFloatStateOf(0f) }
+
+        val bgBrush = Brush.verticalGradient(
+            colors = listOf(ambient, Color(0xFF111122), Bg)
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(bgBrush)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // ── ВЕРХНИЙ БЛОК: Навигация, папки, список удалённых и КРУПНАЯ кнопка удаления ──
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Строка 1: Назад в загрузчик + Очень маленькая кнопка «Удалённые»
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Surface(
+                        onClick = onBackToDownloader,
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.White.copy(alpha = 0.10f)
+                    ) {
+                        Text(
+                            "⬇ Загрузчик",
+                            color = Yellow,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Text(
+                        "ПЛЕЕР · MusicDownloader",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    // Очень маленькая кнопка списка удалённых песен
+                    Surface(
+                        onClick = { showDeletedList = !showDeletedList },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (showDeletedList) Yellow else Color.White.copy(alpha = 0.08f)
+                    ) {
+                        Text(
+                            "ЧС (${deletedList.size})",
+                            color = if (showDeletedList) Bg else TextGrey,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Строка 2: Маленькие кнопки переключения папок + название текущей папки/альбома
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.30f))
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = { AudioPlayerManager.prevFolder(context) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            "◀",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { showFolderPicker = !showFolderPicker }
+                            .padding(horizontal = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "📁 ${AudioPlayerManager.selectedFolder}",
+                            color = Yellow,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val countInfo = if (AudioPlayerManager.currentPlaylist.isNotEmpty()) {
+                            "Трек ${AudioPlayerManager.currentIndex + 1} из ${AudioPlayerManager.currentPlaylist.size} · нажми для списка папок"
+                        } else {
+                            "Папка пуста"
+                        }
+                        Text(
+                            countInfo,
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 10.sp,
+                            maxLines = 1
+                        )
+                    }
+
+                    Surface(
+                        onClick = { AudioPlayerManager.nextFolder(context) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            "▶",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                // Выпадающий список папок (если нажали на название папки)
+                if (showFolderPicker) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF141426))
+                            .padding(6.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        AudioPlayerManager.folders.forEach { folderName ->
+                            val isSelected = folderName == AudioPlayerManager.selectedFolder
+                            val countInFolder = if (folderName == AudioPlayerManager.ALL_FOLDERS) {
+                                AudioPlayerManager.allTracks.size
+                            } else {
+                                AudioPlayerManager.allTracks.count { it.folderName == folderName }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSelected) Yellow else Color.Transparent)
+                                    .clickable {
+                                        AudioPlayerManager.selectFolder(context, folderName)
+                                        showFolderPicker = false
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    folderName,
+                                    color = if (isSelected) Bg else Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "$countInFolder",
+                                    color = if (isSelected) Bg else TextGrey,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Панель чёрного списка удалённых песен (если открыта маленькой кнопкой ЧС)
+                if (showDeletedList) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF141426))
+                            .padding(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Удалённые песни (не скачиваются повторно)",
+                                color = Yellow,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            TextButton(
+                                onClick = { showDeletedList = false },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("Закрыть", color = TextGrey, fontSize = 11.sp)
+                            }
+                        }
+
+                        if (deletedList.size > 4) {
+                            OutlinedTextField(
+                                value = deletedSearch,
+                                onValueChange = { deletedSearch = it },
+                                placeholder = { Text("Поиск…", color = TextGrey, fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = fieldColors()
+                            )
+                            Spacer(Modifier.height(4.dp))
+                        }
+
+                        val filteredDel = if (deletedSearch.isBlank()) {
+                            deletedList
+                        } else {
+                            val q = deletedSearch.trim().lowercase()
+                            deletedList.filter { it.title.lowercase().contains(q) }
+                        }
+
+                        if (filteredDel.isEmpty()) {
+                            Text(
+                                "Список удалённых песен пуст",
+                                color = TextGrey,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        } else {
+                            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                                filteredDel.forEach { delItem ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp)
+                                            .background(Bg2, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                delItem.title,
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (delItem.folder.isNotEmpty()) {
+                                                Text(
+                                                    "Папка: ${delItem.folder}",
+                                                    color = TextGrey,
+                                                    fontSize = 9.sp
+                                                )
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { DeletedTracksManager.remove(context, delItem.key) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("✕", color = Color(0xFFFF7A7A), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ (с таймером 4 сек для отмены)
+                val isCountingDelete = pendingDel != null
+                Button(
+                    onClick = { AudioPlayerManager.onDeleteButtonClicked(context) },
+                    enabled = track != null,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isCountingDelete) Yellow else RedBtn,
+                        disabledContainerColor = Color.White.copy(alpha = 0.08f)
+                    )
+                ) {
+                    Text(
+                        text = if (isCountingDelete) {
+                            "ОТМЕНИТЬ УДАЛЕНИЕ ($delSec с)"
+                        } else {
+                            "🗑  УДАЛИТЬ ПЕСНЮ С ТЕЛЕФОНА"
+                        },
+                        color = if (isCountingDelete) Bg else Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+
+            // ── ЦЕНТРАЛЬНЫЙ БЛОК: Превьюшка в стиле Realme + Название + Полоса перемотки ──
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Квадратная превьюшка обложки (стиль Realme Music)
+                Box(
+                    modifier = Modifier
+                        .size(210.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (cover != null) {
+                        Image(
+                            bitmap = cover,
+                            contentDescription = "Обложка трека",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            "♫",
+                            color = Yellow.copy(alpha = 0.75f),
+                            fontSize = 68.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                if (track != null) {
+                    Text(
+                        text = track.title,
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = track.artist.ifBlank { "Неизвестный исполнитель" },
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Альбом / папка: ${track.folderName}",
+                        color = Yellow.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Text(
+                        text = "В папке MusicDownloader пока нет песен",
+                        color = TextGrey,
+                        fontSize = 15.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                if (AudioPlayerManager.playerNotice.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = AudioPlayerManager.playerNotice,
+                        color = Yellow,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Полоса перемотки и время
+                val safeDur = durationMs.coerceAtLeast(1L)
+                val currentRatio = if (isDraggingSlider) {
+                    dragSliderPos
+                } else {
+                    (positionMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                }
+
+                Slider(
+                    value = currentRatio,
+                    onValueChange = {
+                        isDraggingSlider = true
+                        dragSliderPos = it
+                    },
+                    onValueChangeFinished = {
+                        AudioPlayerManager.seekTo((dragSliderPos * safeDur).toLong())
+                        isDraggingSlider = false
+                    },
+                    enabled = track != null,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Yellow,
+                        activeTrackColor = Yellow,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                    )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    val shownPos = if (isDraggingSlider) (dragSliderPos * safeDur).toLong() else positionMs
+                    Text(formatTime(shownPos), color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+                    Text(formatTime(durationMs), color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+                }
+            }
+
+            // ── НИЖНИЙ БЛОК: ОГРОМНЫЕ КНОПКИ ПЕРЕКЛЮЧЕНИЯ ДЛЯ ВОЖДЕНИЯ ──
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Предыдущий трек
+                Button(
+                    onClick = { AudioPlayerManager.prev(context) },
+                    enabled = track != null,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(86.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.14f)
+                    )
+                ) {
+                    Text("⏮", color = Color.White, fontSize = 30.sp)
+                }
+
+                // Пауза / Пуск
+                Button(
+                    onClick = { AudioPlayerManager.togglePlayPause(context) },
+                    enabled = track != null,
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(86.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Yellow
+                    )
+                ) {
+                    Text(
+                        if (isPlaying) "⏸" else "▶",
+                        color = Bg,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                // Следующий трек
+                Button(
+                    onClick = { AudioPlayerManager.next(context) },
+                    enabled = track != null,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(86.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.14f)
+                    )
+                ) {
+                    Text("⏭", color = Color.White, fontSize = 30.sp)
+                }
+            }
+        }
+    }
+
+    private fun formatTime(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val min = totalSec / 60L
+        val sec = totalSec % 60L
+        return String.format(Locale.US, "%02d:%02d", min, sec)
+    }
+
+    @Composable
+    private fun DownloaderScreen(sharedUrl: String, onOpenPlayer: () -> Unit) {
         val context = LocalContext.current
         val clipboard = LocalClipboardManager.current
 
@@ -212,9 +802,29 @@ class MainActivity : ComponentActivity() {
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            Text("Music Downloader", color = Yellow, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Text("Яндекс.Музыка · FLAC / MP3 · обложка, теги, текст",
-                color = TextGrey, fontSize = 12.sp)
+            // Заголовок + Кнопка перехода в Музыкальный плеер вверху
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Music Downloader", color = Yellow, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text("Яндекс.Музыка · FLAC / MP3", color = TextGrey, fontSize = 11.sp)
+                }
+                Button(
+                    onClick = onOpenPlayer,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Yellow)
+                ) {
+                    Text(
+                        if (AudioPlayerManager.isPlaying) "🎧 Плеер ▶" else "🎧 Плеер",
+                        color = Bg,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
 
             if (!audioGranted) {
                 Spacer(Modifier.height(10.dp))
