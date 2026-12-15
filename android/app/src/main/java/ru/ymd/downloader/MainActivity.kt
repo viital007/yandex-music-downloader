@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.Settings as AndroidSettings
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -56,6 +57,7 @@ private val Bg = Color(0xFF0D0D1A)
 private val Bg2 = Color(0xFF1A1A2E)
 private val Yellow = Color(0xFFFFDB4D)
 private val RedBtn = Color(0xFFD9534F)
+private val GreenBtn = Color(0xFF28A745)
 private val TextGrey = Color(0xFF9A9AAE)
 
 class MainActivity : ComponentActivity() {
@@ -173,6 +175,11 @@ class MainActivity : ComponentActivity() {
             AudioPlayerManager.isPlayerScreenOpen = playerTab
             if (playerTab) {
                 AudioPlayerManager.refreshLibrary(context, keepCurrentTrack = true)
+                if (settings.voiceControlEnabled && VoiceControlManager.hasMicPermission(context)) {
+                    VoiceControlManager.setEnabled(context, true)
+                }
+            } else {
+                VoiceControlManager.onHostPause()
             }
         }
 
@@ -198,6 +205,10 @@ class MainActivity : ComponentActivity() {
         val pendingDel = AudioPlayerManager.pendingDeleteTrack
         val delSec = AudioPlayerManager.deleteCountdownSec
         val deletedList = DeletedTracksManager.items
+        val voiceEnabled = VoiceControlManager.isEnabled
+        val voiceListening = VoiceControlManager.isListening
+        val voiceHeard = VoiceControlManager.lastHeardText
+        val voiceErr = VoiceControlManager.voiceError
 
         var hasAllFiles by remember { mutableStateOf(AudioPlayerManager.hasAllFilesPermission()) }
         var showFolderPicker by remember { mutableStateOf(false) }
@@ -206,11 +217,41 @@ class MainActivity : ComponentActivity() {
         var isDraggingSlider by remember { mutableStateOf(false) }
         var dragSliderPos by remember { mutableFloatStateOf(0f) }
 
+        val micPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                settings.voiceControlEnabled = true
+                VoiceControlManager.setEnabled(context, true)
+            } else {
+                settings.voiceControlEnabled = false
+                VoiceControlManager.voiceError = "Доступ к микрофону запрещён"
+            }
+        }
+
+        // Не даём экрану гаснуть, пока включено голосовое управление в поездке
+        DisposableEffect(voiceEnabled) {
+            val activity = context as? Activity
+            if (voiceEnabled) {
+                activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            onDispose {
+                activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+
         DisposableEffect(context) {
             val activity = context as? ComponentActivity
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     hasAllFiles = AudioPlayerManager.hasAllFilesPermission()
+                    if (AudioPlayerManager.isPlayerScreenOpen) {
+                        VoiceControlManager.onHostResume(context)
+                    }
+                } else if (event == Lifecycle.Event.ON_PAUSE) {
+                    VoiceControlManager.onHostPause()
                 }
             }
             activity?.lifecycle?.addObserver(observer)
@@ -227,10 +268,10 @@ class MainActivity : ComponentActivity() {
             modifier = Modifier
                 .fillMaxSize()
                 .background(bgBrush)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // ── ВЕРХНИЙ БЛОК: Навигация, папки, список удалённых и КРУПНАЯ кнопка удаления ──
+            // ── ВЕРХНИЙ БЛОК: Навигация, Голос, папки, ЧС и КРУПНАЯ кнопка удаления ──
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -251,12 +292,36 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    Text(
-                        "ПЛЕЕР · MusicDownloader",
-                        color = Color.White.copy(alpha = 0.65f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    // Переключатель голосового управления в поездке
+                    Surface(
+                        onClick = {
+                            if (voiceEnabled) {
+                                settings.voiceControlEnabled = false
+                                VoiceControlManager.setEnabled(context, false)
+                            } else {
+                                if (VoiceControlManager.hasMicPermission(context)) {
+                                    settings.voiceControlEnabled = true
+                                    VoiceControlManager.setEnabled(context, true)
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (voiceEnabled) GreenBtn else Color.White.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = when {
+                                voiceEnabled && voiceListening -> "🎙 Голос: ВКЛ"
+                                voiceEnabled -> "🎙 Голос: пауза…"
+                                else -> "🎙 Голос: ВЫКЛ"
+                            },
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
 
                     Surface(
                         onClick = { showDeletedList = !showDeletedList },
@@ -268,9 +333,28 @@ class MainActivity : ComponentActivity() {
                             color = if (showDeletedList) Bg else TextGrey,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
                         )
                     }
+                }
+
+                // Строка статуса распознанных голосовых команд
+                if (voiceEnabled || voiceErr.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    val statusLine = when {
+                        voiceErr.isNotEmpty() -> "⚠ $voiceErr"
+                        voiceHeard.isNotEmpty() -> "🗣 $voiceHeard"
+                        else -> "🎙 Скажите: «дальше», «назад», «пауза», «удалить», «отмена»"
+                    }
+                    Text(
+                        text = statusLine,
+                        color = if (voiceErr.isNotEmpty()) Color(0xFFFF8A80) else Color(0xFF98F5B1),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
                 // Одноразовая кнопка постоянного разрешения удаления файлов (на Android 11+)
@@ -292,7 +376,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
                 // Маленькие кнопки переключения папок + название текущей папки/альбома
                 Row(
@@ -366,7 +450,7 @@ class MainActivity : ComponentActivity() {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 180.dp)
+                            .heightIn(max = 175.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color(0xFF141426))
                             .padding(6.dp)
@@ -416,7 +500,7 @@ class MainActivity : ComponentActivity() {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp)
+                            .heightIn(max = 210.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color(0xFF141426))
                             .padding(8.dp)
@@ -506,10 +590,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
 
                 // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ
-                // После нажатия сразу играет следующий трек, а кнопка показывает таймер отмены
+                // После нажатия (или голосовой команды «удалить») сразу играет следующий трек, а кнопка показывает таймер отмены
                 val isCountingDelete = pendingDel != null
                 Button(
                     onClick = { AudioPlayerManager.onDeleteButtonClicked(context) },
@@ -517,7 +601,7 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp),
+                        .height(54.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isCountingDelete) Yellow else RedBtn,
                         disabledContainerColor = Color.White.copy(alpha = 0.08f)
@@ -550,16 +634,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // ── ЦЕНТРАЛЬНЫЙ БЛОК: Превьюшка в стиле Realme + Название + Полоса перемотки ──
+            // ── ЦЕНТРАЛЬНЫЙ БЛОК: Превьюшка + Название + Полоса перемотки ──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                    .padding(vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
                     modifier = Modifier
-                        .size(205.dp)
+                        .size(195.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(Color.White.copy(alpha = 0.08f))
                         .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp)),
@@ -576,13 +660,13 @@ class MainActivity : ComponentActivity() {
                         Text(
                             "♫",
                             color = Yellow.copy(alpha = 0.75f),
-                            fontSize = 68.sp,
+                            fontSize = 64.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
 
                 if (track != null) {
                     Text(
@@ -595,7 +679,7 @@ class MainActivity : ComponentActivity() {
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = track.artist.ifBlank { "Неизвестный исполнитель" },
                         color = Color.White.copy(alpha = 0.75f),
@@ -605,7 +689,7 @@ class MainActivity : ComponentActivity() {
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = "Альбом / папка: ${track.folderName}",
                         color = Yellow.copy(alpha = 0.9f),
@@ -623,7 +707,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (AudioPlayerManager.playerNotice.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = AudioPlayerManager.playerNotice,
                         color = Yellow,
@@ -633,7 +717,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
 
                 val safeDur = durationMs.coerceAtLeast(1L)
                 val currentRatio = if (isDraggingSlider) {
@@ -685,7 +769,7 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(86.dp),
+                        .height(84.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White.copy(alpha = 0.14f)
                     )
@@ -699,7 +783,7 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier
                         .weight(1.35f)
-                        .height(86.dp),
+                        .height(84.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Yellow
                     )
@@ -718,7 +802,7 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(86.dp),
+                        .height(84.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White.copy(alpha = 0.14f)
                     )
