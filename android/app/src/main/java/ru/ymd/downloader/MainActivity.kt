@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.Settings as AndroidSettings
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,6 +42,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,6 +67,7 @@ class MainActivity : ComponentActivity() {
         settings = Settings(this)
         HistoryManager.ensureLoaded(this)
         DeletedTracksManager.ensureLoaded(this)
+        AudioPlayerManager.initSystemHooks(this)
 
         val shared = if (intent?.action == Intent.ACTION_SEND)
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty() else ""
@@ -127,6 +131,22 @@ class MainActivity : ComponentActivity() {
         return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun openAllFilesPermissionSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val intent = Intent(
+                    AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     @Composable
     private fun MainRoot(sharedUrl: String) {
         val context = LocalContext.current
@@ -179,11 +199,25 @@ class MainActivity : ComponentActivity() {
         val delSec = AudioPlayerManager.deleteCountdownSec
         val deletedList = DeletedTracksManager.items
 
+        var hasAllFiles by remember { mutableStateOf(AudioPlayerManager.hasAllFilesPermission()) }
         var showFolderPicker by remember { mutableStateOf(false) }
         var showDeletedList by remember { mutableStateOf(false) }
         var deletedSearch by remember { mutableStateOf("") }
         var isDraggingSlider by remember { mutableStateOf(false) }
         var dragSliderPos by remember { mutableFloatStateOf(0f) }
+
+        DisposableEffect(context) {
+            val activity = context as? ComponentActivity
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    hasAllFiles = AudioPlayerManager.hasAllFilesPermission()
+                }
+            }
+            activity?.lifecycle?.addObserver(observer)
+            onDispose {
+                activity?.lifecycle?.removeObserver(observer)
+            }
+        }
 
         val bgBrush = Brush.verticalGradient(
             colors = listOf(ambient, Color(0xFF111122), Bg)
@@ -198,7 +232,6 @@ class MainActivity : ComponentActivity() {
         ) {
             // ── ВЕРХНИЙ БЛОК: Навигация, папки, список удалённых и КРУПНАЯ кнопка удаления ──
             Column(modifier = Modifier.fillMaxWidth()) {
-                // Строка 1: Назад в загрузчик + Очень маленькая кнопка «Удалённые»
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -225,7 +258,6 @@ class MainActivity : ComponentActivity() {
                         fontWeight = FontWeight.SemiBold
                     )
 
-                    // Очень маленькая кнопка списка удалённых песен
                     Surface(
                         onClick = { showDeletedList = !showDeletedList },
                         shape = RoundedCornerShape(8.dp),
@@ -241,9 +273,28 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Одноразовая кнопка постоянного разрешения удаления файлов (на Android 11+)
+                if (!hasAllFiles) {
+                    Spacer(Modifier.height(6.dp))
+                    Button(
+                        onClick = { openAllFilesPermissionSettings() },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().height(34.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2B2B44))
+                    ) {
+                        Text(
+                            "🔓 Разрешить удаление без запросов Android (1 раз)",
+                            color = Yellow,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(8.dp))
 
-                // Строка 2: Маленькие кнопки переключения папок + название текущей папки/альбома
+                // Маленькие кнопки переключения папок + название текущей папки/альбома
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -309,7 +360,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Выпадающий список папок (если нажали на название папки)
+                // Выпадающий список папок
                 if (showFolderPicker) {
                     Spacer(Modifier.height(6.dp))
                     Column(
@@ -359,7 +410,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Панель чёрного списка удалённых песен (если открыта маленькой кнопкой ЧС)
+                // Панель чёрного списка удалённых песен
                 if (showDeletedList) {
                     Spacer(Modifier.height(6.dp))
                     Column(
@@ -457,30 +508,45 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(10.dp))
 
-                // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ (с таймером 4 сек для отмены)
+                // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ
+                // После нажатия сразу играет следующий трек, а кнопка показывает таймер отмены
                 val isCountingDelete = pendingDel != null
                 Button(
                     onClick = { AudioPlayerManager.onDeleteButtonClicked(context) },
-                    enabled = track != null,
+                    enabled = track != null || isCountingDelete,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp),
+                        .height(56.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isCountingDelete) Yellow else RedBtn,
                         disabledContainerColor = Color.White.copy(alpha = 0.08f)
                     )
                 ) {
-                    Text(
-                        text = if (isCountingDelete) {
-                            "ОТМЕНИТЬ УДАЛЕНИЕ ($delSec с)"
-                        } else {
-                            "🗑  УДАЛИТЬ ПЕСНЮ С ТЕЛЕФОНА"
-                        },
-                        color = if (isCountingDelete) Bg else Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    if (isCountingDelete && pendingDel != null) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "ОТМЕНИТЬ УДАЛЕНИЕ ($delSec с)",
+                                color = Bg,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = pendingDel.title,
+                                color = Bg.copy(alpha = 0.8f),
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "🗑  УДАЛИТЬ ПЕСНЮ С ТЕЛЕФОНА",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
             }
 
@@ -491,10 +557,9 @@ class MainActivity : ComponentActivity() {
                     .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Квадратная превьюшка обложки (стиль Realme Music)
                 Box(
                     modifier = Modifier
-                        .size(210.dp)
+                        .size(205.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(Color.White.copy(alpha = 0.08f))
                         .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp)),
@@ -517,7 +582,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
                 if (track != null) {
                     Text(
@@ -568,9 +633,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
-                // Полоса перемотки и время
                 val safeDur = durationMs.coerceAtLeast(1L)
                 val currentRatio = if (isDraggingSlider) {
                     dragSliderPos
@@ -615,7 +679,6 @@ class MainActivity : ComponentActivity() {
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Предыдущий трек
                 Button(
                     onClick = { AudioPlayerManager.prev(context) },
                     enabled = track != null,
@@ -630,7 +693,6 @@ class MainActivity : ComponentActivity() {
                     Text("⏮", color = Color.White, fontSize = 30.sp)
                 }
 
-                // Пауза / Пуск
                 Button(
                     onClick = { AudioPlayerManager.togglePlayPause(context) },
                     enabled = track != null,
@@ -650,7 +712,6 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // Следующий трек
                 Button(
                     onClick = { AudioPlayerManager.next(context) },
                     enabled = track != null,
@@ -802,7 +863,6 @@ class MainActivity : ComponentActivity() {
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            // Заголовок + Кнопка перехода в Музыкальный плеер вверху
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1198,7 +1258,7 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(16.dp))
 
-            // ── Качество ──
+            // ── Качество (по умолчанию MP3 320) ──
             Text("Качество", color = Color.White, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             Row {
@@ -1215,29 +1275,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-            CheckRow("Переупаковывать FLAC в настоящий .flac", nativeFlac) {
-                nativeFlac = it; settings.nativeFlac = it
-            }
-            CheckRow("Сохранять текст песни", lyrics) {
-                lyrics = it; settings.lyrics = it
-            }
-            CheckRow("Быстрый пропуск уже скачанных (по всем папкам)", fastSkip) {
-                fastSkip = it; settings.fastSkip = it
-            }
-            CheckRow("Только по Wi-Fi (автопауза при обрыве)", wifiOnly) {
-                wifiOnly = it; settings.wifiOnly = it
-            }
-            CheckRow("Создавать файл плейлиста .m3u", createM3u) {
-                createM3u = it; settings.createM3u = it
-            }
-            CheckRow("Вибросигнал по завершении", vibrateOnFinish) {
-                vibrateOnFinish = it; settings.vibrateOnFinish = it
-            }
+            Spacer(Modifier.height(14.dp))
 
-            Spacer(Modifier.height(18.dp))
-
-            // ── Кнопки управления загрузкой ──
+            // ── Кнопки управления загрузкой сразу под плашками качества ──
             if (!busy) {
                 val hasInputUrl = url.trim().isNotBlank()
                 val totalToRun = linkQueue.size + if (hasInputUrl) 1 else 0
@@ -1344,6 +1384,29 @@ class MainActivity : ComponentActivity() {
             }
             Text(status, color = TextGrey, fontSize = 13.sp)
 
+            Spacer(Modifier.height(14.dp))
+
+            // ── Галочки параметров ниже кнопки «Скачать» ──
+            CheckRow("Переупаковывать FLAC в настоящий .flac", nativeFlac) {
+                nativeFlac = it; settings.nativeFlac = it
+            }
+            CheckRow("Сохранять текст песни", lyrics) {
+                lyrics = it; settings.lyrics = it
+            }
+            CheckRow("Быстрый пропуск уже скачанных (по всем папкам)", fastSkip) {
+                fastSkip = it; settings.fastSkip = it
+            }
+            CheckRow("Только по Wi-Fi (автопауза при обрыве)", wifiOnly) {
+                wifiOnly = it; settings.wifiOnly = it
+            }
+            CheckRow("Создавать файл плейлиста .m3u", createM3u) {
+                createM3u = it; settings.createM3u = it
+            }
+            CheckRow("Вибросигнал по завершении", vibrateOnFinish) {
+                vibrateOnFinish = it; settings.vibrateOnFinish = it
+            }
+
+            // ── Список скачанных песен (Журнал) ──
             if (log.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
                 Row(
