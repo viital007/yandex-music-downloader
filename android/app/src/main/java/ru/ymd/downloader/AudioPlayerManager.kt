@@ -1,0 +1,639 @@
+package ru.ymd.downloader
+
+import android.app.RecoverableSecurityException
+import android.content.ContentUris
+import android.content.Context
+import android.content.IntentSender
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import java.io.File
+
+data class LocalAudioTrack(
+    val mediaId: Long,
+    val uri: Uri,
+    val filePath: String,
+    val fileName: String,
+    val title: String,
+    val artist: String,
+    val folderName: String,
+    val durationMs: Long,
+) {
+    /** Полное имя для отображения и чёрного списка («Исполнитель - Название»). */
+    fun displayFullName(): String {
+        val noExt = fileName.replace(Regex("\\.(flac|mp3|m4a|ogg|wav)$", RegexOption.IGNORE_CASE), "")
+        if (noExt.contains(" - ")) return noExt
+        return if (artist.isNotBlank() && title.isNotBlank()) "$artist - $title"
+        else title.ifBlank { noExt }
+    }
+}
+
+/** Встроенный проигрыватель треков из папки Music/MusicDownloader с удалением и адаптивным фоном. */
+object AudioPlayerManager {
+
+    const val ALL_FOLDERS = "Все папки"
+    const val ROOT_FOLDER = "Общая папка"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaPlayer: MediaPlayer? = null
+
+    val allTracks = mutableStateListOf<LocalAudioTrack>()
+    val folders = mutableStateListOf<String>()
+    val currentPlaylist = mutableStateListOf<LocalAudioTrack>()
+
+    var isPlayerScreenOpen by mutableStateOf(false)
+    var selectedFolder by mutableStateOf(ALL_FOLDERS)
+    var currentIndex by mutableIntStateOf(-1)
+    var isPlaying by mutableStateOf(false)
+    var positionMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(0L)
+    var playerNotice by mutableStateOf("")
+
+    var coverBitmap by mutableStateOf<ImageBitmap?>(null)
+    var ambientColor by mutableStateOf(Color(0xFF1C1C34))
+
+    // Состояние отложенного удаления (4 секунды на отмену)
+    var pendingDeleteTrack by mutableStateOf<LocalAudioTrack?>(null)
+    var deleteCountdownSec by mutableIntStateOf(0)
+
+    // Если Android 11+ требует системного подтверждения для удаления чужого файла
+    var pendingSystemDeleteSender by mutableStateOf<IntentSender?>(null)
+    private var pendingSystemDeleteTrack: LocalAudioTrack? = null
+
+    private var deleteTimerRunnable: Runnable? = null
+    private var lastLoadedArtUri: String = ""
+
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            val mp = mediaPlayer
+            if (mp != null && isPlaying) {
+                try {
+                    positionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val d = mp.duration.toLong()
+                    if (d > 0) durationMs = d
+                } catch (_: Exception) {}
+            }
+            mainHandler.postDelayed(this, 300L)
+        }
+    }
+
+    init {
+        mainHandler.postDelayed(progressTicker, 300L)
+    }
+
+    fun currentTrack(): LocalAudioTrack? {
+        return currentPlaylist.getOrNull(currentIndex)
+    }
+
+    /** Сканирует только папку Music/MusicDownloader и её подпапки. */
+    fun refreshLibrary(context: Context, keepCurrentTrack: Boolean = true) {
+        val appCtx = context.applicationContext
+        val previousUri = if (keepCurrentTrack) currentTrack()?.uri?.toString() else null
+
+        Thread {
+            val found = scanMusicDownloaderOnly(appCtx)
+            val folderNames = buildList {
+                add(ALL_FOLDERS)
+                val distinct = found.map { it.folderName }.distinct().sortedWith(
+                    compareBy<String> { it == ROOT_FOLDER }.thenBy { it.lowercase() }
+                )
+                addAll(distinct)
+            }
+
+            mainHandler.post {
+                allTracks.clear()
+                allTracks.addAll(found)
+
+                folders.clear()
+                folders.addAll(folderNames)
+
+                if (selectedFolder !in folderNames) {
+                    selectedFolder = ALL_FOLDERS
+                }
+                rebuildPlaylist(previousUri, autoPlayIfChanged = false, context = appCtx)
+            }
+        }.start()
+    }
+
+    fun selectFolder(context: Context, folderName: String) {
+        commitPendingDeleteImmediately(context)
+        if (selectedFolder == folderName && currentPlaylist.isNotEmpty()) return
+        selectedFolder = folderName
+        rebuildPlaylist(keepUri = null, autoPlayIfChanged = isPlaying, context = context)
+    }
+
+    fun nextFolder(context: Context) {
+        if (folders.size <= 1) return
+        val idx = folders.indexOf(selectedFolder).coerceAtLeast(0)
+        val next = folders[(idx + 1) % folders.size]
+        selectFolder(context, next)
+    }
+
+    fun prevFolder(context: Context) {
+        if (folders.size <= 1) return
+        val idx = folders.indexOf(selectedFolder).coerceAtLeast(0)
+        val prev = folders[(idx - 1 + folders.size) % folders.size]
+        selectFolder(context, prev)
+    }
+
+    private fun rebuildPlaylist(keepUri: String?, autoPlayIfChanged: Boolean, context: Context) {
+        val filtered = if (selectedFolder == ALL_FOLDERS) {
+            allTracks.toList()
+        } else {
+            allTracks.filter { it.folderName == selectedFolder }
+        }
+
+        currentPlaylist.clear()
+        currentPlaylist.addAll(filtered)
+
+        if (filtered.isEmpty()) {
+            stopPlayback()
+            currentIndex = -1
+            coverBitmap = null
+            ambientColor = Color(0xFF1C1C34)
+            lastLoadedArtUri = ""
+            return
+        }
+
+        val keptIndex = if (keepUri != null) {
+            filtered.indexOfFirst { it.uri.toString() == keepUri }
+        } else -1
+
+        if (keptIndex >= 0) {
+            currentIndex = keptIndex
+            loadArtworkAsync(context, filtered[keptIndex])
+        } else {
+            currentIndex = 0
+            if (autoPlayIfChanged) {
+                playAt(context, 0)
+            } else {
+                stopPlayback()
+                positionMs = 0L
+                durationMs = filtered[0].durationMs
+                loadArtworkAsync(context, filtered[0])
+            }
+        }
+    }
+
+    fun playAt(context: Context, index: Int) {
+        commitPendingDeleteImmediately(context)
+        if (index !in currentPlaylist.indices) return
+        val track = currentPlaylist[index]
+        currentIndex = index
+        playerNotice = ""
+        loadArtworkAsync(context, track)
+
+        releasePlayer()
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(context.applicationContext, track.uri)
+                setOnPreparedListener { player ->
+                    durationMs = player.duration.toLong().coerceAtLeast(track.durationMs)
+                    positionMs = 0L
+                    player.start()
+                    isPlaying = true
+                }
+                setOnCompletionListener {
+                    next(context)
+                }
+                setOnErrorListener { _, _, _ ->
+                    isPlaying = false
+                    playerNotice = "Ошибка файла: ${track.fileName}"
+                    true
+                }
+                prepareAsync()
+            }
+            mediaPlayer = mp
+        } catch (e: Exception) {
+            isPlaying = false
+            playerNotice = "Не удалось открыть трек"
+        }
+    }
+
+    fun togglePlayPause(context: Context) {
+        val mp = mediaPlayer
+        if (mp != null) {
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    isPlaying = false
+                } else {
+                    mp.start()
+                    isPlaying = true
+                }
+                return
+            } catch (_: Exception) {}
+        }
+        if (currentPlaylist.isNotEmpty()) {
+            val targetIdx = if (currentIndex in currentPlaylist.indices) currentIndex else 0
+            playAt(context, targetIdx)
+        }
+    }
+
+    fun pause() {
+        try {
+            if (mediaPlayer?.isPlaying == true) {
+                mediaPlayer?.pause()
+            }
+        } catch (_: Exception) {}
+        isPlaying = false
+    }
+
+    fun seekTo(ms: Long) {
+        val target = ms.coerceIn(0L, durationMs.coerceAtLeast(1L))
+        positionMs = target
+        try {
+            mediaPlayer?.seekTo(target.toInt())
+        } catch (_: Exception) {}
+    }
+
+    fun next(context: Context) {
+        commitPendingDeleteImmediately(context)
+        if (currentPlaylist.isEmpty()) return
+        val nextIdx = if (currentIndex + 1 < currentPlaylist.size) currentIndex + 1 else 0
+        playAt(context, nextIdx)
+    }
+
+    fun prev(context: Context) {
+        commitPendingDeleteImmediately(context)
+        if (currentPlaylist.isEmpty()) return
+        // Если прошло больше 4 секунд песни — возвращаем в начало текущей
+        if (positionMs > 4000L && mediaPlayer != null) {
+            seekTo(0L)
+            return
+        }
+        val prevIdx = if (currentIndex - 1 >= 0) currentIndex - 1 else currentPlaylist.lastIndex
+        playAt(context, prevIdx)
+    }
+
+    /** Нажатие на большую кнопку «Удалить»: запускает 4-сек таймер или отменяет его. */
+    fun onDeleteButtonClicked(context: Context) {
+        val current = currentTrack() ?: return
+        if (pendingDeleteTrack != null) {
+            cancelPendingDelete()
+            playerNotice = "Удаление отменено"
+            return
+        }
+
+        pendingDeleteTrack = current
+        deleteCountdownSec = 4
+        scheduleNextCountdownTick(context.applicationContext)
+    }
+
+    fun cancelPendingDelete() {
+        deleteTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+        deleteTimerRunnable = null
+        pendingDeleteTrack = null
+        deleteCountdownSec = 0
+    }
+
+    private fun scheduleNextCountdownTick(appCtx: Context) {
+        deleteTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            val target = pendingDeleteTrack ?: return@Runnable
+            if (deleteCountdownSec > 1) {
+                deleteCountdownSec -= 1
+                scheduleNextCountdownTick(appCtx)
+            } else {
+                pendingDeleteTrack = null
+                deleteCountdownSec = 0
+                executePhysicalDelete(appCtx, target, advanceAfter = true)
+            }
+        }
+        deleteTimerRunnable = r
+        mainHandler.postDelayed(r, 1000L)
+    }
+
+    /** Если пользователь переключил трек во время обратного отсчёта — удаляем сразу. */
+    fun commitPendingDeleteImmediately(context: Context) {
+        val target = pendingDeleteTrack ?: return
+        cancelPendingDelete()
+        executePhysicalDelete(context.applicationContext, target, advanceAfter = false)
+    }
+
+    private fun executePhysicalDelete(appCtx: Context, track: LocalAudioTrack, advanceAfter: Boolean) {
+        // 1. Всегда заносим в чёрный список, чтобы песня больше не скачивалась повторно
+        DeletedTracksManager.addDeleted(
+            context = appCtx,
+            displayTitle = track.displayFullName(),
+            folder = track.folderName
+        )
+
+        var deletedOk = false
+        try {
+            val rows = appCtx.contentResolver.delete(track.uri, null, null)
+            if (rows > 0) deletedOk = true
+        } catch (securityEx: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val pi = MediaStore.createDeleteRequest(appCtx.contentResolver, listOf(track.uri))
+                    pendingSystemDeleteTrack = track
+                    pendingSystemDeleteSender = pi.intentSender
+                    return
+                } catch (_: Exception) {}
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && securityEx is RecoverableSecurityException) {
+                pendingSystemDeleteTrack = track
+                pendingSystemDeleteSender = securityEx.userAction.actionIntent.intentSender
+                return
+            }
+        } catch (_: Exception) {}
+
+        if (!deletedOk && track.filePath.isNotBlank()) {
+            try {
+                val f = File(track.filePath)
+                if (!f.exists() || f.delete()) {
+                    deletedOk = true
+                }
+            } catch (_: Exception) {}
+        }
+
+        removeTrackFromListsAndAdvance(appCtx, track, advanceAfter)
+    }
+
+    fun onSystemDeleteResult(context: Context, granted: Boolean) {
+        pendingSystemDeleteSender = null
+        val track = pendingSystemDeleteTrack ?: return
+        pendingSystemDeleteTrack = null
+        if (granted) {
+            removeTrackFromListsAndAdvance(context.applicationContext, track, advanceAfter = true)
+        } else {
+            playerNotice = "Файл оставлен, но добавлен в чёрный список"
+        }
+    }
+
+    private fun removeTrackFromListsAndAdvance(appCtx: Context, track: LocalAudioTrack, advanceAfter: Boolean) {
+        val wasCurrent = currentTrack()?.uri == track.uri
+        val oldIdx = currentIndex
+
+        allTracks.removeAll { it.uri == track.uri }
+        currentPlaylist.removeAll { it.uri == track.uri }
+
+        playerNotice = "Удалено: ${track.displayFullName()}"
+
+        if (currentPlaylist.isEmpty()) {
+            stopPlayback()
+            currentIndex = -1
+            coverBitmap = null
+            ambientColor = Color(0xFF1C1C34)
+            lastLoadedArtUri = ""
+            return
+        }
+
+        if (wasCurrent && advanceAfter) {
+            val nextIdx = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
+            playAt(appCtx, nextIdx)
+        } else if (wasCurrent) {
+            currentIndex = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
+        } else if (oldIdx >= currentPlaylist.size) {
+            currentIndex = currentPlaylist.lastIndex
+        }
+    }
+
+    private fun stopPlayback() {
+        releasePlayer()
+        isPlaying = false
+        positionMs = 0L
+    }
+
+    private fun releasePlayer() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {}
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {}
+        mediaPlayer = null
+    }
+
+    /** Извлекает обложку и средний цвет превьюшки в фоновом потоке (максимально легковесно). */
+    private fun loadArtworkAsync(context: Context, track: LocalAudioTrack) {
+        val uriKey = track.uri.toString()
+        if (uriKey == lastLoadedArtUri) return
+        lastLoadedArtUri = uriKey
+
+        val appCtx = context.applicationContext
+        Thread {
+            var decodedBmp: Bitmap? = null
+            var computedColor = Color(0xFF1C1C34)
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(appCtx, track.uri)
+                val artBytes = retriever.embeddedPicture
+                if (artBytes != null && artBytes.isNotEmpty()) {
+                    decodedBmp = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+                    if (decodedBmp != null) {
+                        computedColor = computeAverageAmbientColor(decodedBmp)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { retriever.release() } catch (_: Throwable) {}
+            }
+
+            val imgBmp = decodedBmp?.asImageBitmap()
+            mainHandler.post {
+                if (lastLoadedArtUri == uriKey) {
+                    coverBitmap = imgBmp
+                    ambientColor = computedColor
+                }
+            }
+        }.start()
+    }
+
+    /** Быстро считает средний цвет по сетке 16x16 и слегка приглушает для читаемости текста. */
+    private fun computeAverageAmbientColor(src: Bitmap): Color {
+        return try {
+            val tiny = Bitmap.createScaledBitmap(src, 16, 16, true)
+            var rSum = 0L
+            var gSum = 0L
+            var bSum = 0L
+            var count = 0L
+            for (y in 0 until tiny.height) {
+                for (x in 0 until tiny.width) {
+                    val px = tiny.getPixel(x, y)
+                    rSum += (px shr 16) and 0xFF
+                    gSum += (px shr 8) and 0xFF
+                    bSum += px and 0xFF
+                    count++
+                }
+            }
+            if (tiny !== src) tiny.recycle()
+            if (count == 0L) return Color(0xFF1C1C34)
+
+            // Делаем оттенок благородно-приглушённым (48% яркости), чтобы кнопки и текст оставались контрастными
+            val r = ((rSum / count) * 0.48f).toInt().coerceIn(18, 125)
+            val g = ((gSum / count) * 0.48f).toInt().coerceIn(18, 125)
+            val b = ((bSum / count) * 0.48f).toInt().coerceIn(26, 135)
+            Color(red = r, green = g, blue = b)
+        } catch (_: Throwable) {
+            Color(0xFF1C1C34)
+        }
+    }
+
+    private fun scanMusicDownloaderOnly(context: Context): List<LocalAudioTrack> {
+        val result = mutableListOf<LocalAudioTrack>()
+        val seenPaths = HashSet<String>()
+
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+
+        val projection = mutableListOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.DATA
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Audio.Media.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+        } else {
+            "${MediaStore.Audio.Media.DATA} LIKE ?"
+        }
+        val selectionArgs = arrayOf("%MusicDownloader%")
+
+        try {
+            context.contentResolver.query(
+                collection,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                } else -1
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val fileName = cursor.getString(nameCol) ?: continue
+                    if (!fileName.matches(Regex(".*\\.(flac|mp3|m4a|ogg|wav)$", RegexOption.IGNORE_CASE))) {
+                        continue
+                    }
+
+                    val dataPath = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
+                    val relPath = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
+                    val folder = extractSubfolderName(relPath, dataPath)
+
+                    val rawArtist = if (artistCol >= 0) cursor.getString(artistCol).orEmpty() else ""
+                    val cleanArtist = if (rawArtist.equals("<unknown>", ignoreCase = true)) "" else rawArtist.trim()
+                    val rawTitle = if (titleCol >= 0) cursor.getString(titleCol).orEmpty().trim() else ""
+                    val dur = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+
+                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    if (dataPath.isNotEmpty()) seenPaths.add(dataPath)
+
+                    result.add(
+                        LocalAudioTrack(
+                            mediaId = id,
+                            uri = uri,
+                            filePath = dataPath,
+                            fileName = fileName,
+                            title = rawTitle.ifEmpty {
+                                fileName.replace(Regex("\\.(flac|mp3|m4a|ogg|wav)$", RegexOption.IGNORE_CASE), "")
+                            },
+                            artist = cleanArtist,
+                            folderName = folder,
+                            durationMs = dur,
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Резервный прямой обход Music/MusicDownloader для только что скачанных файлов
+        try {
+            @Suppress("DEPRECATION")
+            val rootDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                "MusicDownloader"
+            )
+            if (rootDir.exists() && rootDir.isDirectory) {
+                rootDir.walkTopDown().forEach { file ->
+                    if (file.isFile &&
+                        file.name.matches(Regex(".*\\.(flac|mp3|m4a|ogg|wav)$", RegexOption.IGNORE_CASE)) &&
+                        file.absolutePath !in seenPaths
+                    ) {
+                        val parentName = file.parentFile?.name ?: ROOT_FOLDER
+                        val folder = if (parentName.equals("MusicDownloader", ignoreCase = true)) {
+                            ROOT_FOLDER
+                        } else parentName
+
+                        val base = file.nameWithoutExtension
+                        val parts = base.split(" - ", limit = 2)
+                        val artist = if (parts.size == 2) parts[0].trim() else ""
+                        val title = if (parts.size == 2) parts[1].trim() else base
+
+                        result.add(
+                            LocalAudioTrack(
+                                mediaId = -1L,
+                                uri = Uri.fromFile(file),
+                                filePath = file.absolutePath,
+                                fileName = file.name,
+                                title = title,
+                                artist = artist,
+                                folderName = folder,
+                                durationMs = 0L,
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        return result
+    }
+
+    private fun extractSubfolderName(relPath: String, dataPath: String): String {
+        val source = relPath.ifBlank { dataPath }.replace('\\', '/')
+        val marker = "MusicDownloader/"
+        val idx = source.indexOf(marker, ignoreCase = true)
+        if (idx < 0) return ROOT_FOLDER
+        val after = source.substring(idx + marker.length).trim('/')
+        if (after.isEmpty()) return ROOT_FOLDER
+        val parts = after.split('/')
+        // Если source — это dataPath, последний сегмент это имя файла
+        return if (relPath.isBlank() && parts.size <= 1) {
+            ROOT_FOLDER
+        } else {
+            parts.first().ifEmpty { ROOT_FOLDER }
+        }
+    }
+}
