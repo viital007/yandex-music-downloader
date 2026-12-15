@@ -1,14 +1,20 @@
 package ru.ymd.downloader
 
 import android.app.RecoverableSecurityException
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -53,6 +59,9 @@ object AudioPlayerManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaPlayer: MediaPlayer? = null
+    private var appContext: Context? = null
+    private var noisyReceiverRegistered = false
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     val allTracks = mutableStateListOf<LocalAudioTrack>()
     val folders = mutableStateListOf<String>()
@@ -69,16 +78,44 @@ object AudioPlayerManager {
     var coverBitmap by mutableStateOf<ImageBitmap?>(null)
     var ambientColor by mutableStateOf(Color(0xFF1C1C34))
 
-    // Состояние отложенного удаления (4 секунды на отмену)
+    // Состояние отложенного удаления (4 секунды на отмену, пока уже играет следующий трек)
     var pendingDeleteTrack by mutableStateOf<LocalAudioTrack?>(null)
     var deleteCountdownSec by mutableIntStateOf(0)
+    private var pendingDeleteOriginalIndex: Int = -1
+    private var pendingDeleteFolder: String = ALL_FOLDERS
 
-    // Если Android 11+ требует системного подтверждения для удаления чужого файла
+    // Резервный системный запрос, если пользователь ещё не выдал постоянный доступ к файлам
     var pendingSystemDeleteSender by mutableStateOf<IntentSender?>(null)
     private var pendingSystemDeleteTrack: LocalAudioTrack? = null
 
     private var deleteTimerRunnable: Runnable? = null
     private var lastLoadedArtUri: String = ""
+
+    /** Слушатель отключения AUX, наушников или Bluetooth-гарнитуры. */
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                if (AudioPlayerManager.isPlaying) {
+                    pause()
+                    playerNotice = "Пауза: отключён AUX / наушники"
+                }
+            }
+        }
+    }
+
+    /** Слушатель аудиофокуса: ставит на паузу, если включили Яндекс.Музыку, YouTube или звонок. */
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (AudioPlayerManager.isPlaying) {
+                    pause()
+                    playerNotice = "Пауза: звук перехватило другое приложение"
+                }
+            }
+        }
+    }
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -98,17 +135,84 @@ object AudioPlayerManager {
         mainHandler.postDelayed(progressTicker, 300L)
     }
 
+    /** Проверяет, выдано ли постоянное разрешение на удаление файлов без запросов Android. */
+    fun hasAllFilesPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun initSystemHooks(context: Context) {
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        if (!noisyReceiverRegistered) {
+            try {
+                val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                appCtx.registerReceiver(becomingNoisyReceiver, filter)
+                noisyReceiverRegistered = true
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun requestAudioFocus(context: Context): Boolean {
+        initSystemHooks(context)
+        val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return true
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Exception) {}
+    }
+
     fun currentTrack(): LocalAudioTrack? {
         return currentPlaylist.getOrNull(currentIndex)
     }
 
     /** Сканирует только папку Music/MusicDownloader и её подпапки. */
     fun refreshLibrary(context: Context, keepCurrentTrack: Boolean = true) {
+        initSystemHooks(context)
         val appCtx = context.applicationContext
         val previousUri = if (keepCurrentTrack) currentTrack()?.uri?.toString() else null
+        val pendingUri = pendingDeleteTrack?.uri?.toString()
 
         Thread {
-            val found = scanMusicDownloaderOnly(appCtx)
+            val found = scanMusicDownloaderOnly(appCtx).filter { it.uri.toString() != pendingUri }
             val folderNames = buildList {
                 add(ALL_FOLDERS)
                 val distinct = found.map { it.folderName }.distinct().sortedWith(
@@ -182,7 +286,7 @@ object AudioPlayerManager {
         } else {
             currentIndex = 0
             if (autoPlayIfChanged) {
-                playAt(context, 0)
+                playAt(context, 0, commitDelete = false)
             } else {
                 stopPlayback()
                 positionMs = 0L
@@ -192,9 +296,19 @@ object AudioPlayerManager {
         }
     }
 
-    fun playAt(context: Context, index: Int) {
-        commitPendingDeleteImmediately(context)
+    fun playAt(context: Context, index: Int, commitDelete: Boolean = true) {
+        initSystemHooks(context)
+        if (commitDelete) {
+            commitPendingDeleteImmediately(context)
+        }
         if (index !in currentPlaylist.indices) return
+
+        if (!requestAudioFocus(context)) {
+            AudioPlayerManager.isPlaying = false
+            playerNotice = "Аудиоканал занят (идёт звонок)"
+            return
+        }
+
         val track = currentPlaylist[index]
         currentIndex = index
         playerNotice = ""
@@ -233,15 +347,22 @@ object AudioPlayerManager {
     }
 
     fun togglePlayPause(context: Context) {
+        initSystemHooks(context)
         val mp = mediaPlayer
         if (mp != null) {
             try {
                 if (mp.isPlaying) {
                     mp.pause()
                     AudioPlayerManager.isPlaying = false
+                    abandonAudioFocus()
                 } else {
-                    mp.start()
-                    AudioPlayerManager.isPlaying = true
+                    if (requestAudioFocus(context)) {
+                        mp.start()
+                        AudioPlayerManager.isPlaying = true
+                        playerNotice = ""
+                    } else {
+                        playerNotice = "Аудиоканал занят (идёт звонок)"
+                    }
                 }
                 return
             } catch (_: Exception) {}
@@ -259,6 +380,7 @@ object AudioPlayerManager {
             }
         } catch (_: Exception) {}
         AudioPlayerManager.isPlaying = false
+        abandonAudioFocus()
     }
 
     fun seekTo(ms: Long) {
@@ -279,7 +401,6 @@ object AudioPlayerManager {
     fun prev(context: Context) {
         commitPendingDeleteImmediately(context)
         if (currentPlaylist.isEmpty()) return
-        // Если прошло больше 4 секунд песни — возвращаем в начало текущей
         if (positionMs > 4000L && mediaPlayer != null) {
             seekTo(0L)
             return
@@ -288,24 +409,66 @@ object AudioPlayerManager {
         playAt(context, prevIdx)
     }
 
-    /** Нажатие на большую кнопку «Удалить»: запускает 4-сек таймер или отменяет его. */
+    /**
+     * Нажатие на большую кнопку «Удалить»:
+     * 1) Сразу переключает плеер на следующую песню.
+     * 2) Запускает 4-секундный таймер отмены (при нажатии «Отменить» возвращает удаляемую песню).
+     */
     fun onDeleteButtonClicked(context: Context) {
-        val current = currentTrack() ?: return
-        if (pendingDeleteTrack != null) {
+        initSystemHooks(context)
+        val appCtx = context.applicationContext
+
+        val existingPending = pendingDeleteTrack
+        if (existingPending != null) {
+            val restoreIdx = pendingDeleteOriginalIndex
+            val restoreFolder = pendingDeleteFolder
             cancelPendingDelete()
-            playerNotice = "Удаление отменено"
+
+            if (allTracks.none { it.uri == existingPending.uri }) {
+                allTracks.add(0, existingPending)
+            }
+            if (selectedFolder == restoreFolder || selectedFolder == ALL_FOLDERS) {
+                if (currentPlaylist.none { it.uri == existingPending.uri }) {
+                    val insertPos = restoreIdx.coerceIn(0, currentPlaylist.size)
+                    currentPlaylist.add(insertPos, existingPending)
+                    playAt(appCtx, insertPos, commitDelete = false)
+                }
+            }
+            playerNotice = "Удаление отменено: ${existingPending.title}"
             return
         }
 
+        val current = currentTrack() ?: return
+        val oldIdx = currentIndex
+        val oldFolder = selectedFolder
+
         pendingDeleteTrack = current
+        pendingDeleteOriginalIndex = oldIdx
+        pendingDeleteFolder = oldFolder
         deleteCountdownSec = 4
-        scheduleNextCountdownTick(context.applicationContext)
+
+        allTracks.removeAll { it.uri == current.uri }
+        currentPlaylist.removeAll { it.uri == current.uri }
+
+        if (currentPlaylist.isEmpty()) {
+            stopPlayback()
+            currentIndex = -1
+            coverBitmap = null
+            ambientColor = Color(0xFF1C1C34)
+            lastLoadedArtUri = ""
+        } else {
+            val nextIdx = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
+            playAt(appCtx, nextIdx, commitDelete = false)
+        }
+
+        scheduleNextCountdownTick(appCtx)
     }
 
     fun cancelPendingDelete() {
         deleteTimerRunnable?.let { mainHandler.removeCallbacks(it) }
         deleteTimerRunnable = null
         pendingDeleteTrack = null
+        pendingDeleteOriginalIndex = -1
         deleteCountdownSec = 0
     }
 
@@ -317,9 +480,8 @@ object AudioPlayerManager {
                 deleteCountdownSec -= 1
                 scheduleNextCountdownTick(appCtx)
             } else {
-                pendingDeleteTrack = null
-                deleteCountdownSec = 0
-                executePhysicalDelete(appCtx, target, advanceAfter = true)
+                cancelPendingDelete()
+                executePhysicalDelete(appCtx, target)
             }
         }
         deleteTimerRunnable = r
@@ -330,11 +492,10 @@ object AudioPlayerManager {
     fun commitPendingDeleteImmediately(context: Context) {
         val target = pendingDeleteTrack ?: return
         cancelPendingDelete()
-        executePhysicalDelete(context.applicationContext, target, advanceAfter = false)
+        executePhysicalDelete(context.applicationContext, target)
     }
 
-    private fun executePhysicalDelete(appCtx: Context, track: LocalAudioTrack, advanceAfter: Boolean) {
-        // 1. Всегда заносим в чёрный список, чтобы песня больше не скачивалась повторно
+    private fun executePhysicalDelete(appCtx: Context, track: LocalAudioTrack) {
         DeletedTracksManager.addDeleted(
             context = appCtx,
             displayTitle = track.displayFullName(),
@@ -342,21 +503,36 @@ object AudioPlayerManager {
         )
 
         var deletedOk = false
+
+        if (hasAllFilesPermission() && track.filePath.isNotBlank()) {
+            try {
+                val f = File(track.filePath)
+                if (!f.exists() || f.delete()) {
+                    deletedOk = true
+                    try {
+                        MediaScannerConnection.scanFile(appCtx, arrayOf(track.filePath), null, null)
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
+
         try {
             val rows = appCtx.contentResolver.delete(track.uri, null, null)
             if (rows > 0) deletedOk = true
         } catch (securityEx: SecurityException) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val pi = MediaStore.createDeleteRequest(appCtx.contentResolver, listOf(track.uri))
+            if (!deletedOk) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val pi = MediaStore.createDeleteRequest(appCtx.contentResolver, listOf(track.uri))
+                        pendingSystemDeleteTrack = track
+                        pendingSystemDeleteSender = pi.intentSender
+                        return
+                    } catch (_: Exception) {}
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && securityEx is RecoverableSecurityException) {
                     pendingSystemDeleteTrack = track
-                    pendingSystemDeleteSender = pi.intentSender
+                    pendingSystemDeleteSender = securityEx.userAction.actionIntent.intentSender
                     return
-                } catch (_: Exception) {}
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && securityEx is RecoverableSecurityException) {
-                pendingSystemDeleteTrack = track
-                pendingSystemDeleteSender = securityEx.userAction.actionIntent.intentSender
-                return
+                }
             }
         } catch (_: Exception) {}
 
@@ -369,7 +545,7 @@ object AudioPlayerManager {
             } catch (_: Exception) {}
         }
 
-        removeTrackFromListsAndAdvance(appCtx, track, advanceAfter)
+        playerNotice = "Удалено: ${track.displayFullName()}"
     }
 
     fun onSystemDeleteResult(context: Context, granted: Boolean) {
@@ -377,37 +553,10 @@ object AudioPlayerManager {
         val track = pendingSystemDeleteTrack ?: return
         pendingSystemDeleteTrack = null
         if (granted) {
-            removeTrackFromListsAndAdvance(context.applicationContext, track, advanceAfter = true)
+            playerNotice = "Удалено: ${track.displayFullName()}"
         } else {
-            playerNotice = "Файл оставлен, но добавлен в чёрный список"
-        }
-    }
-
-    private fun removeTrackFromListsAndAdvance(appCtx: Context, track: LocalAudioTrack, advanceAfter: Boolean) {
-        val wasCurrent = currentTrack()?.uri == track.uri
-        val oldIdx = currentIndex
-
-        allTracks.removeAll { it.uri == track.uri }
-        currentPlaylist.removeAll { it.uri == track.uri }
-
-        playerNotice = "Удалено: ${track.displayFullName()}"
-
-        if (currentPlaylist.isEmpty()) {
-            stopPlayback()
-            currentIndex = -1
-            coverBitmap = null
-            ambientColor = Color(0xFF1C1C34)
-            lastLoadedArtUri = ""
-            return
-        }
-
-        if (wasCurrent && advanceAfter) {
-            val nextIdx = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
-            playAt(appCtx, nextIdx)
-        } else if (wasCurrent) {
-            currentIndex = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
-        } else if (oldIdx >= currentPlaylist.size) {
-            currentIndex = currentPlaylist.lastIndex
+            playerNotice = "Добавлено в ЧС (выдайте доступ к файлам для удаления)"
+            refreshLibrary(context.applicationContext, keepCurrentTrack = true)
         }
     }
 
@@ -415,6 +564,7 @@ object AudioPlayerManager {
         releasePlayer()
         AudioPlayerManager.isPlaying = false
         positionMs = 0L
+        abandonAudioFocus()
     }
 
     private fun releasePlayer() {
@@ -547,6 +697,9 @@ object AudioPlayerManager {
                     }
 
                     val dataPath = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
+                    if (dataPath.isNotEmpty() && !File(dataPath).exists()) {
+                        continue
+                    }
                     val relPath = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
                     val folder = extractSubfolderName(relPath, dataPath)
 
