@@ -52,6 +52,7 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DeletedTracksManager.ensureLoaded(this)
         createChannel()
     }
 
@@ -178,6 +179,7 @@ class DownloadService : Service() {
                 runLinkQueue(settings)
             }
         } finally {
+            AudioPlayerManager.refreshLibrary(this, keepCurrentTrack = true)
             releaseLocks()
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -261,6 +263,18 @@ class DownloadService : Service() {
 
                 waitIfPausedOrNoWifi(posPrefix, label)
                 if (DownloadState.isCancelledFlag) break
+
+                // 0. Проверка чёрного списка удалённых песен
+                if (DeletedTracksManager.isDeleted(track)) {
+                    batchDone++
+                    batchSkipped++
+                    DownloadState.markTrackSuccess(track)
+                    DownloadState.addLog("⛔ $label (удалена ранее)")
+                    val p = (index + 1).toFloat() / batch.tracks.size
+                    DownloadState.updateProgress(p)
+                    currentProgressPercent = (p * 100).toInt()
+                    continue
+                }
 
                 // 1. Быстрый пропуск по всем папкам
                 if (fastSkip) {
@@ -385,7 +399,7 @@ class DownloadService : Service() {
                 DownloadState.isCancelledFlag ->
                     "Остановлено: новых $batchNew, пропущено $batchSkipped из ${batch.tracks.size}"
                 batchFailed == 0 && batchSkipped > 0 ->
-                    "Готово: новых $batchNew, пропущено дублей $batchSkipped"
+                    "Готово: новых $batchNew, пропущено $batchSkipped"
                 batchFailed == 0 ->
                     "Готово: скачано $batchNew из ${batch.tracks.size}"
                 else ->
@@ -408,7 +422,7 @@ class DownloadService : Service() {
             batchesProcessed > 1 ->
                 "Очередь завершена ($batchesProcessed сб.): новых $totalNewAll, пропущено $totalSkippedAll, ошибок: $totalFailedAll"
             totalFailedAll == 0 && totalSkippedAll > 0 ->
-                "Готово: новых $totalNewAll, пропущено дублей $totalSkippedAll"
+                "Готово: новых $totalNewAll, пропущено $totalSkippedAll"
             totalFailedAll == 0 ->
                 "Готово: скачано $totalNewAll"
             else ->
