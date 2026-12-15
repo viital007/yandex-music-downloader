@@ -2,56 +2,58 @@ package ru.ymd.downloader
 
 import android.content.Context
 
-/** Настройки приложения. Хранятся локально на устройстве. */
 class Settings(context: Context) {
 
     private val prefs = context.getSharedPreferences("ymd", Context.MODE_PRIVATE)
 
     var token: String
         get() = prefs.getString("token", "") ?: ""
-        set(v) = prefs.edit().putString("token", v).apply()
+        set(value) = prefs.edit().putString("token", value).apply()
 
     var quality: Quality
-        get() = when (prefs.getString("quality", "AUTO")) {
-            "FLAC" -> Quality.FLAC
-            "MP3_320" -> Quality.MP3_320
-            else -> Quality.AUTO
+        get() {
+            val saved = prefs.getString("quality", Quality.MP3_320.name) ?: Quality.MP3_320.name
+            return try {
+                Quality.valueOf(saved)
+            } catch (_: Exception) {
+                Quality.MP3_320
+            }
         }
-        set(v) = prefs.edit().putString("quality", v.name).apply()
+        set(value) = prefs.edit().putString("quality", value.name).apply()
 
     var nativeFlac: Boolean
         get() = prefs.getBoolean("nativeFlac", true)
-        set(v) = prefs.edit().putBoolean("nativeFlac", v).apply()
+        set(value) = prefs.edit().putBoolean("nativeFlac", value).apply()
 
     var lyrics: Boolean
         get() = prefs.getBoolean("lyrics", false)
-        set(v) = prefs.edit().putBoolean("lyrics", v).apply()
+        set(value) = prefs.edit().putBoolean("lyrics", value).apply()
 
     var fastSkip: Boolean
         get() = prefs.getBoolean("fastSkip", true)
-        set(v) = prefs.edit().putBoolean("fastSkip", v).apply()
+        set(value) = prefs.edit().putBoolean("fastSkip", value).apply()
 
     var wifiOnly: Boolean
         get() = prefs.getBoolean("wifiOnly", false)
-        set(v) = prefs.edit().putBoolean("wifiOnly", v).apply()
+        set(value) = prefs.edit().putBoolean("wifiOnly", value).apply()
 
     var createM3u: Boolean
         get() = prefs.getBoolean("createM3u", true)
-        set(v) = prefs.edit().putBoolean("createM3u", v).apply()
+        set(value) = prefs.edit().putBoolean("createM3u", value).apply()
 
     var vibrateOnFinish: Boolean
         get() = prefs.getBoolean("vibrateOnFinish", true)
-        set(v) = prefs.edit().putBoolean("vibrateOnFinish", v).apply()
+        set(value) = prefs.edit().putBoolean("vibrateOnFinish", value).apply()
 
     var historyFileUri: String
         get() = prefs.getString("historyFileUri", "") ?: ""
-        set(v) = prefs.edit().putString("historyFileUri", v).apply()
+        set(value) = prefs.edit().putString("historyFileUri", value).apply()
 
     companion object {
-        /** Из адреса после авторизации достаём сам токен. */
         fun extractToken(raw: String): String {
-            val m = Regex("[#&?]access_token=([A-Za-z0-9_.\\-]+)").find(raw)
-            return m?.groupValues?.get(1) ?: raw.trim()
+            val trimmed = raw.trim()
+            val match = Regex("access_token=([^&\\s]+)").find(trimmed)
+            return match?.groupValues?.getOrNull(1) ?: trimmed
         }
     }
 }
