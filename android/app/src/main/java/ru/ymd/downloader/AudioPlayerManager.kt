@@ -83,7 +83,7 @@ object AudioPlayerManager {
     private val progressTicker = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
-            if (mp != null && isPlaying) {
+            if (mp != null && AudioPlayerManager.isPlaying) {
                 try {
                     positionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
                     val d = mp.duration.toLong()
@@ -136,7 +136,7 @@ object AudioPlayerManager {
         commitPendingDeleteImmediately(context)
         if (selectedFolder == folderName && currentPlaylist.isNotEmpty()) return
         selectedFolder = folderName
-        rebuildPlaylist(keepUri = null, autoPlayIfChanged = isPlaying, context = context)
+        rebuildPlaylist(keepUri = null, autoPlayIfChanged = AudioPlayerManager.isPlaying, context = context)
     }
 
     fun nextFolder(context: Context) {
@@ -202,33 +202,32 @@ object AudioPlayerManager {
 
         releasePlayer()
         try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(context.applicationContext, track.uri)
-                setOnPreparedListener { player ->
-                    durationMs = player.duration.toLong().coerceAtLeast(track.durationMs)
-                    positionMs = 0L
-                    player.start()
-                    isPlaying = true
-                }
-                setOnCompletionListener {
-                    next(context)
-                }
-                setOnErrorListener { _, _, _ ->
-                    isPlaying = false
-                    playerNotice = "Ошибка файла: ${track.fileName}"
-                    true
-                }
-                prepareAsync()
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setDataSource(context.applicationContext, track.uri)
+            mp.setOnPreparedListener { player ->
+                durationMs = player.duration.toLong().coerceAtLeast(track.durationMs)
+                positionMs = 0L
+                player.start()
+                AudioPlayerManager.isPlaying = true
             }
+            mp.setOnCompletionListener {
+                next(context)
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                AudioPlayerManager.isPlaying = false
+                playerNotice = "Ошибка файла: ${track.fileName}"
+                true
+            }
+            mp.prepareAsync()
             mediaPlayer = mp
         } catch (e: Exception) {
-            isPlaying = false
+            AudioPlayerManager.isPlaying = false
             playerNotice = "Не удалось открыть трек"
         }
     }
@@ -239,10 +238,10 @@ object AudioPlayerManager {
             try {
                 if (mp.isPlaying) {
                     mp.pause()
-                    isPlaying = false
+                    AudioPlayerManager.isPlaying = false
                 } else {
                     mp.start()
-                    isPlaying = true
+                    AudioPlayerManager.isPlaying = true
                 }
                 return
             } catch (_: Exception) {}
@@ -259,7 +258,7 @@ object AudioPlayerManager {
                 mediaPlayer?.pause()
             }
         } catch (_: Exception) {}
-        isPlaying = false
+        AudioPlayerManager.isPlaying = false
     }
 
     fun seekTo(ms: Long) {
@@ -414,7 +413,7 @@ object AudioPlayerManager {
 
     private fun stopPlayback() {
         releasePlayer()
-        isPlaying = false
+        AudioPlayerManager.isPlaying = false
         positionMs = 0L
     }
 
@@ -483,7 +482,6 @@ object AudioPlayerManager {
             if (tiny !== src) tiny.recycle()
             if (count == 0L) return Color(0xFF1C1C34)
 
-            // Делаем оттенок благородно-приглушённым (48% яркости), чтобы кнопки и текст оставались контрастными
             val r = ((rSum / count) * 0.48f).toInt().coerceIn(18, 125)
             val g = ((gSum / count) * 0.48f).toInt().coerceIn(18, 125)
             val b = ((bSum / count) * 0.48f).toInt().coerceIn(26, 135)
@@ -629,7 +627,6 @@ object AudioPlayerManager {
         val after = source.substring(idx + marker.length).trim('/')
         if (after.isEmpty()) return ROOT_FOLDER
         val parts = after.split('/')
-        // Если source — это dataPath, последний сегмент это имя файла
         return if (relPath.isBlank() && parts.size <= 1) {
             ROOT_FOLDER
         } else {
