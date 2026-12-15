@@ -12,9 +12,12 @@ import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadata
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaScannerConnection
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -51,7 +54,7 @@ data class LocalAudioTrack(
     }
 }
 
-/** Встроенный проигрыватель треков из папки Music/MusicDownloader с удалением и адаптивным фоном. */
+/** Встроенный проигрыватель треков из папки Music/MusicDownloader с голосовым и системным управлением. */
 object AudioPlayerManager {
 
     const val ALL_FOLDERS = "Все папки"
@@ -62,6 +65,8 @@ object AudioPlayerManager {
     private var appContext: Context? = null
     private var noisyReceiverRegistered = false
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var mediaSession: MediaSession? = null
+    private var pausedByTransientFocus = false
 
     val allTracks = mutableStateListOf<LocalAudioTrack>()
     val folders = mutableStateListOf<String>()
@@ -103,15 +108,47 @@ object AudioPlayerManager {
         }
     }
 
-    /** Слушатель аудиофокуса: ставит на паузу, если включили Яндекс.Музыку, YouTube или звонок. */
+    /**
+     * Слушатель аудиофокуса:
+     * - При запуске Яндекс.Музыки / YouTube (AUDIOFOCUS_LOSS) сразу ставит на паузу.
+     * - При подсказках навигатора слегка приглушает громкость и возвращает обратно.
+     * - Не конфликтует со встроенным голосовым управлением.
+     */
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                pausedByTransientFocus = false
                 if (AudioPlayerManager.isPlaying) {
                     pause()
                     playerNotice = "Пауза: звук перехватило другое приложение"
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (!VoiceControlManager.isListening && AudioPlayerManager.isPlaying) {
+                    try {
+                        mediaPlayer?.pause()
+                        AudioPlayerManager.isPlaying = false
+                        pausedByTransientFocus = true
+                        updateMediaSessionState()
+                    } catch (_: Exception) {}
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                try {
+                    mediaPlayer?.setVolume(0.28f, 0.28f)
+                } catch (_: Exception) {}
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                try {
+                    mediaPlayer?.setVolume(1.0f, 1.0f)
+                } catch (_: Exception) {}
+                if (pausedByTransientFocus) {
+                    pausedByTransientFocus = false
+                    try {
+                        mediaPlayer?.start()
+                        AudioPlayerManager.isPlaying = true
+                        updateMediaSessionState()
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -154,6 +191,81 @@ object AudioPlayerManager {
                 noisyReceiverRegistered = true
             } catch (_: Exception) {}
         }
+        ensureMediaSession(appCtx)
+    }
+
+    private fun ensureMediaSession(appCtx: Context) {
+        if (mediaSession != null) return
+        try {
+            val session = MediaSession(appCtx, "YmdCarAudioPlayer")
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    if (!AudioPlayerManager.isPlaying) {
+                        togglePlayPause(appCtx)
+                    }
+                }
+
+                override fun onPause() {
+                    pause()
+                }
+
+                override fun onSkipToNext() {
+                    next(appCtx)
+                }
+
+                override fun onSkipToPrevious() {
+                    prev(appCtx)
+                }
+
+                override fun onStop() {
+                    pause()
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    seekTo(pos)
+                }
+            })
+            session.isActive = true
+            mediaSession = session
+        } catch (_: Throwable) {}
+    }
+
+    private fun updateMediaSessionState() {
+        val session = mediaSession ?: return
+        try {
+            val track = currentTrack()
+            if (track != null) {
+                val meta = MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artist.ifBlank { "MusicDownloader" })
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, track.folderName)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+                    .build()
+                session.setMetadata(meta)
+            }
+
+            val stateCode = if (AudioPlayerManager.isPlaying) {
+                PlaybackState.STATE_PLAYING
+            } else if (track != null) {
+                PlaybackState.STATE_PAUSED
+            } else {
+                PlaybackState.STATE_STOPPED
+            }
+
+            val actions = PlaybackState.ACTION_PLAY or
+                PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_SKIP_TO_NEXT or
+                PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackState.ACTION_SEEK_TO or
+                PlaybackState.ACTION_STOP
+
+            val playbackState = PlaybackState.Builder()
+                .setActions(actions)
+                .setState(stateCode, positionMs, if (AudioPlayerManager.isPlaying) 1.0f else 0f)
+                .build()
+            session.setPlaybackState(playbackState)
+        } catch (_: Throwable) {}
     }
 
     private fun requestAudioFocus(context: Context): Boolean {
@@ -273,6 +385,7 @@ object AudioPlayerManager {
             coverBitmap = null
             ambientColor = Color(0xFF1C1C34)
             lastLoadedArtUri = ""
+            updateMediaSessionState()
             return
         }
 
@@ -283,6 +396,7 @@ object AudioPlayerManager {
         if (keptIndex >= 0) {
             currentIndex = keptIndex
             loadArtworkAsync(context, filtered[keptIndex])
+            updateMediaSessionState()
         } else {
             currentIndex = 0
             if (autoPlayIfChanged) {
@@ -292,6 +406,7 @@ object AudioPlayerManager {
                 positionMs = 0L
                 durationMs = filtered[0].durationMs
                 loadArtworkAsync(context, filtered[0])
+                updateMediaSessionState()
             }
         }
     }
@@ -306,11 +421,13 @@ object AudioPlayerManager {
         if (!requestAudioFocus(context)) {
             AudioPlayerManager.isPlaying = false
             playerNotice = "Аудиоканал занят (идёт звонок)"
+            updateMediaSessionState()
             return
         }
 
         val track = currentPlaylist[index]
         currentIndex = index
+        pausedByTransientFocus = false
         playerNotice = ""
         loadArtworkAsync(context, track)
 
@@ -329,6 +446,7 @@ object AudioPlayerManager {
                 positionMs = 0L
                 player.start()
                 AudioPlayerManager.isPlaying = true
+                updateMediaSessionState()
             }
             mp.setOnCompletionListener {
                 next(context)
@@ -336,13 +454,16 @@ object AudioPlayerManager {
             mp.setOnErrorListener { _, _, _ ->
                 AudioPlayerManager.isPlaying = false
                 playerNotice = "Ошибка файла: ${track.fileName}"
+                updateMediaSessionState()
                 true
             }
             mp.prepareAsync()
             mediaPlayer = mp
+            updateMediaSessionState()
         } catch (e: Exception) {
             AudioPlayerManager.isPlaying = false
             playerNotice = "Не удалось открыть трек"
+            updateMediaSessionState()
         }
     }
 
@@ -354,16 +475,19 @@ object AudioPlayerManager {
                 if (mp.isPlaying) {
                     mp.pause()
                     AudioPlayerManager.isPlaying = false
+                    pausedByTransientFocus = false
                     abandonAudioFocus()
                 } else {
                     if (requestAudioFocus(context)) {
                         mp.start()
                         AudioPlayerManager.isPlaying = true
+                        pausedByTransientFocus = false
                         playerNotice = ""
                     } else {
                         playerNotice = "Аудиоканал занят (идёт звонок)"
                     }
                 }
+                updateMediaSessionState()
                 return
             } catch (_: Exception) {}
         }
@@ -380,7 +504,9 @@ object AudioPlayerManager {
             }
         } catch (_: Exception) {}
         AudioPlayerManager.isPlaying = false
+        pausedByTransientFocus = false
         abandonAudioFocus()
+        updateMediaSessionState()
     }
 
     fun seekTo(ms: Long) {
@@ -389,6 +515,7 @@ object AudioPlayerManager {
         try {
             mediaPlayer?.seekTo(target.toInt())
         } catch (_: Exception) {}
+        updateMediaSessionState()
     }
 
     fun next(context: Context) {
@@ -410,9 +537,9 @@ object AudioPlayerManager {
     }
 
     /**
-     * Нажатие на большую кнопку «Удалить»:
+     * Нажатие на большую кнопку «Удалить» (или голосовая команда «удалить» / «отмена»):
      * 1) Сразу переключает плеер на следующую песню.
-     * 2) Запускает 4-секундный таймер отмены (при нажатии «Отменить» возвращает удаляемую песню).
+     * 2) Запускает 4-секундный таймер отмены (при отмене возвращает удаляемую песню).
      */
     fun onDeleteButtonClicked(context: Context) {
         initSystemHooks(context)
@@ -456,6 +583,7 @@ object AudioPlayerManager {
             coverBitmap = null
             ambientColor = Color(0xFF1C1C34)
             lastLoadedArtUri = ""
+            updateMediaSessionState()
         } else {
             val nextIdx = oldIdx.coerceIn(0, currentPlaylist.lastIndex)
             playAt(appCtx, nextIdx, commitDelete = false)
@@ -563,8 +691,10 @@ object AudioPlayerManager {
     private fun stopPlayback() {
         releasePlayer()
         AudioPlayerManager.isPlaying = false
+        pausedByTransientFocus = false
         positionMs = 0L
         abandonAudioFocus()
+        updateMediaSessionState()
     }
 
     private fun releasePlayer() {
