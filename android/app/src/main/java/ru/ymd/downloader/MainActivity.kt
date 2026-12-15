@@ -20,6 +20,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -40,6 +43,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -52,6 +56,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val Bg = Color(0xFF0D0D1A)
 private val Bg2 = Color(0xFF1A1A2E)
@@ -193,6 +198,121 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Широкая полоса перемотки под палец для удобного попадания в дороге. */
+    @Composable
+    private fun ThickCarSeekBar(
+        positionMs: Long,
+        durationMs: Long,
+        enabled: Boolean,
+        onSeek: (Long) -> Unit
+    ) {
+        var isDragging by remember { mutableStateOf(false) }
+        var dragFraction by remember { mutableFloatStateOf(0f) }
+
+        val safeDuration by rememberUpdatedState(durationMs.coerceAtLeast(1L))
+        val currentOnSeek by rememberUpdatedState(onSeek)
+        val currentEnabled by rememberUpdatedState(enabled)
+
+        val liveFraction = (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+        val displayFraction = if (isDragging) dragFraction else liveFraction
+        val shownMs = if (isDragging) (dragFraction * safeDuration).toLong() else positionMs
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            if (!currentEnabled) return@detectTapGestures
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            val frac = (offset.x / widthPx).coerceIn(0f, 1f)
+                            currentOnSeek((frac * safeDuration).toLong())
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                if (!currentEnabled) return@detectHorizontalDragGestures
+                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                                isDragging = true
+                                dragFraction = (offset.x / widthPx).coerceIn(0f, 1f)
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                if (!currentEnabled) return@detectHorizontalDragGestures
+                                change.consume()
+                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                                dragFraction = (change.position.x / widthPx).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = {
+                                if (currentEnabled && isDragging) {
+                                    currentOnSeek((dragFraction * safeDuration).toLong())
+                                }
+                                isDragging = false
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.CenterStart
+            ) {
+                val trackHeight = 22.dp
+                val thumbWidth = 8.dp
+                val maxTravelPx = (constraints.maxWidth - with(androidx.compose.ui.platform.LocalDensity.current) { thumbWidth.toPx() })
+                    .coerceAtLeast(0f)
+
+                // Фон полосы
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(trackHeight)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(Color.White.copy(alpha = 0.22f))
+                        .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(11.dp))
+                ) {
+                    // Заполненная часть
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(displayFraction)
+                            .fillMaxHeight()
+                            .background(if (enabled) Yellow else Color.White.copy(alpha = 0.35f))
+                    )
+                }
+
+                // Контрастный бегунок для наглядности пальца
+                if (enabled) {
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset((displayFraction * maxTravelPx).roundToInt(), 0) }
+                            .width(thumbWidth)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.White)
+                            .border(1.dp, Bg, RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    formatTime(shownMs),
+                    color = if (isDragging) Yellow else Color.White.copy(alpha = 0.8f),
+                    fontSize = 12.sp,
+                    fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Normal
+                )
+                Text(
+                    formatTime(durationMs),
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+
     @Composable
     private fun PlayerScreen(onBackToDownloader: () -> Unit) {
         val context = LocalContext.current
@@ -214,8 +334,6 @@ class MainActivity : ComponentActivity() {
         var showFolderPicker by remember { mutableStateOf(false) }
         var showDeletedList by remember { mutableStateOf(false) }
         var deletedSearch by remember { mutableStateOf("") }
-        var isDraggingSlider by remember { mutableStateOf(false) }
-        var dragSliderPos by remember { mutableFloatStateOf(0f) }
 
         val micPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -313,7 +431,7 @@ class MainActivity : ComponentActivity() {
                         Text(
                             text = when {
                                 voiceEnabled && voiceListening -> "🎙 Голос: ВКЛ"
-                                voiceEnabled -> "🎙 Голос: пауза…"
+                                voiceEnabled -> "🎙 Голос: ожидание…"
                                 else -> "🎙 Голос: ВЫКЛ"
                             },
                             color = Color.White,
@@ -344,7 +462,7 @@ class MainActivity : ComponentActivity() {
                     val statusLine = when {
                         voiceErr.isNotEmpty() -> "⚠ $voiceErr"
                         voiceHeard.isNotEmpty() -> "🗣 $voiceHeard"
-                        else -> "🎙 Скажите: «дальше», «назад», «пауза», «удалить», «отмена»"
+                        else -> "🎙 «дальше», «пролистай», «пауза», «продолжи», «удали», «отмена»"
                     }
                     Text(
                         text = statusLine,
@@ -593,7 +711,6 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.height(8.dp))
 
                 // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ
-                // После нажатия (или голосовой команды «удалить») сразу играет следующий трек, а кнопка показывает таймер отмены
                 val isCountingDelete = pendingDel != null
                 Button(
                     onClick = { AudioPlayerManager.onDeleteButtonClicked(context) },
@@ -601,7 +718,7 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp),
+                        .height(52.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isCountingDelete) Yellow else RedBtn,
                         disabledContainerColor = Color.White.copy(alpha = 0.08f)
@@ -634,16 +751,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // ── ЦЕНТРАЛЬНЫЙ БЛОК: Превьюшка + Название + Полоса перемотки ──
+            // ── ЦЕНТРАЛЬНЫЙ БЛОК: Превьюшка + Название + Широкая полоса перемотки ──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp),
+                    .padding(vertical = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
                     modifier = Modifier
-                        .size(195.dp)
+                        .size(170.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(Color.White.copy(alpha = 0.08f))
                         .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp)),
@@ -660,26 +777,26 @@ class MainActivity : ComponentActivity() {
                         Text(
                             "♫",
                             color = Yellow.copy(alpha = 0.75f),
-                            fontSize = 64.sp,
+                            fontSize = 58.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
 
                 if (track != null) {
                     Text(
                         text = track.title,
                         color = Color.White,
-                        fontSize = 20.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = track.artist.ifBlank { "Неизвестный исполнитель" },
                         color = Color.White.copy(alpha = 0.75f),
@@ -688,14 +805,6 @@ class MainActivity : ComponentActivity() {
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "Альбом / папка: ${track.folderName}",
-                        color = Yellow.copy(alpha = 0.9f),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
                     )
                 } else {
                     Text(
@@ -711,7 +820,8 @@ class MainActivity : ComponentActivity() {
                     Text(
                         text = AudioPlayerManager.playerNotice,
                         color = Yellow,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -719,95 +829,94 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(4.dp))
 
-                val safeDur = durationMs.coerceAtLeast(1L)
-                val currentRatio = if (isDraggingSlider) {
-                    dragSliderPos
-                } else {
-                    (positionMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
-                }
-
-                Slider(
-                    value = currentRatio,
-                    onValueChange = {
-                        isDraggingSlider = true
-                        dragSliderPos = it
-                    },
-                    onValueChangeFinished = {
-                        AudioPlayerManager.seekTo((dragSliderPos * safeDur).toLong())
-                        isDraggingSlider = false
-                    },
+                // Широкая полоса перемотки под палец
+                ThickCarSeekBar(
+                    positionMs = positionMs,
+                    durationMs = durationMs,
                     enabled = track != null,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Yellow,
-                        activeTrackColor = Yellow,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.2f)
-                    )
+                    onSeek = { targetMs -> AudioPlayerManager.seekTo(targetMs) }
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    val shownPos = if (isDraggingSlider) (dragSliderPos * safeDur).toLong() else positionMs
-                    Text(formatTime(shownPos), color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
-                    Text(formatTime(durationMs), color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
-                }
             }
 
-            // ── НИЖНИЙ БЛОК: ОГРОМНЫЕ КНОПКИ ПЕРЕКЛЮЧЕНИЯ ДЛЯ ВОЖДЕНИЯ ──
-            Row(
+            // ── НИЖНИЙ БЛОК: Кнопка быстрой промотки + огромные кнопки управления ──
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // Кнопка умной промотки (дублирует голосовую команду «пролистай» / «промотай»)
+                val nextStep = AudioPlayerManager.nextSmartSeekStepSec()
                 Button(
-                    onClick = { AudioPlayerManager.prev(context) },
+                    onClick = { AudioPlayerManager.smartForwardSeek(context) },
                     enabled = track != null,
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(84.dp),
+                        .fillMaxWidth()
+                        .height(44.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White.copy(alpha = 0.14f)
                     )
                 ) {
-                    Text("⏮", color = Color.White, fontSize = 30.sp)
-                }
-
-                Button(
-                    onClick = { AudioPlayerManager.togglePlayPause(context) },
-                    enabled = track != null,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .height(84.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Yellow
-                    )
-                ) {
                     Text(
-                        if (isPlaying) "⏸" else "▶",
-                        color = Bg,
-                        fontSize = 34.sp,
+                        text = "⏩  ПРОЛИСТАТЬ (+${nextStep} сек к припеву)",
+                        color = Yellow,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
 
-                Button(
-                    onClick = { AudioPlayerManager.next(context) },
-                    enabled = track != null,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(84.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White.copy(alpha = 0.14f)
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("⏭", color = Color.White, fontSize = 30.sp)
+                    Button(
+                        onClick = { AudioPlayerManager.prev(context) },
+                        enabled = track != null,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(80.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.14f)
+                        )
+                    ) {
+                        Text("⏮", color = Color.White, fontSize = 28.sp)
+                    }
+
+                    Button(
+                        onClick = { AudioPlayerManager.togglePlayPause(context) },
+                        enabled = track != null,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .height(80.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Yellow
+                        )
+                    ) {
+                        Text(
+                            if (isPlaying) "⏸" else "▶",
+                            color = Bg,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Button(
+                        onClick = { AudioPlayerManager.next(context) },
+                        enabled = track != null,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(80.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.14f)
+                        )
+                    ) {
+                        Text("⏭", color = Color.White, fontSize = 28.sp)
+                    }
                 }
             }
         }
