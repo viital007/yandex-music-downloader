@@ -49,6 +49,10 @@ class Settings(context: Context) {
         get() = prefs.getString("historyFileUri", "") ?: ""
         set(value) = prefs.edit().putString("historyFileUri", value).apply()
 
+    var voiceControlEnabled: Boolean
+        get() = prefs.getBoolean("voiceControlEnabled", false)
+        set(value) = prefs.edit().putBoolean("voiceControlEnabled", value).apply()
+
     companion object {
         fun extractToken(raw: String): String {
             val trimmed = raw.trim()
