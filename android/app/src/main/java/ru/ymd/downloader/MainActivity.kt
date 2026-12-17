@@ -22,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -262,7 +263,6 @@ class MainActivity : ComponentActivity() {
                 val maxTravelPx = (constraints.maxWidth - with(androidx.compose.ui.platform.LocalDensity.current) { thumbWidth.toPx() })
                     .coerceAtLeast(0f)
 
-                // Фон полосы
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -271,7 +271,6 @@ class MainActivity : ComponentActivity() {
                         .background(Color.White.copy(alpha = 0.22f))
                         .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(11.dp))
                 ) {
-                    // Заполненная часть
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(displayFraction)
@@ -280,7 +279,6 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // Контрастный бегунок для наглядности пальца
                 if (enabled) {
                     Box(
                         modifier = Modifier
@@ -329,10 +327,13 @@ class MainActivity : ComponentActivity() {
         val voiceListening = VoiceControlManager.isListening
         val voiceHeard = VoiceControlManager.lastHeardText
         val voiceErr = VoiceControlManager.voiceError
+        val activeEq = EqualizerManager.currentPreset
+        val eqNote = EqualizerManager.statusNote
 
         var hasAllFiles by remember { mutableStateOf(AudioPlayerManager.hasAllFilesPermission()) }
         var showFolderPicker by remember { mutableStateOf(false) }
         var showDeletedList by remember { mutableStateOf(false) }
+        var showEqPanel by remember { mutableStateOf(false) }
         var deletedSearch by remember { mutableStateOf("") }
 
         val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -347,7 +348,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Не даём экрану гаснуть, пока включено голосовое управление в поездке
         DisposableEffect(voiceEnabled) {
             val activity = context as? Activity
             if (voiceEnabled) {
@@ -389,7 +389,7 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // ── ВЕРХНИЙ БЛОК: Навигация, Голос, папки, ЧС и КРУПНАЯ кнопка удаления ──
+            // ── ВЕРХНИЙ БЛОК: Навигация, Голос, Эквалайзер, ЧС и КРУПНАЯ кнопка удаления ──
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -406,11 +406,10 @@ class MainActivity : ComponentActivity() {
                             color = Yellow,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                         )
                     }
 
-                    // Переключатель голосового управления в поездке
                     Surface(
                         onClick = {
                             if (voiceEnabled) {
@@ -437,7 +436,22 @@ class MainActivity : ComponentActivity() {
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        onClick = { showEqPanel = !showEqPanel },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (showEqPanel || activeEq != EqPreset.FLAT) Yellow else Color.White.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = "🎛 EQ",
+                            color = if (showEqPanel || activeEq != EqPreset.FLAT) Bg else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                         )
                     }
 
@@ -456,7 +470,49 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Строка статуса распознанных голосовых команд
+                if (showEqPanel) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF141426))
+                            .padding(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            EqPreset.entries.forEach { preset ->
+                                val selected = preset == activeEq
+                                Surface(
+                                    onClick = { EqualizerManager.selectPreset(context, preset) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) Yellow else Bg2
+                                ) {
+                                    Text(
+                                        text = preset.title,
+                                        color = if (selected) Bg else Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (eqNote.isNotEmpty()) {
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                text = eqNote,
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
                 if (voiceEnabled || voiceErr.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     val statusLine = when {
@@ -475,7 +531,6 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // Одноразовая кнопка постоянного разрешения удаления файлов (на Android 11+)
                 if (!hasAllFiles) {
                     Spacer(Modifier.height(6.dp))
                     Button(
@@ -496,7 +551,6 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(6.dp))
 
-                // Маленькие кнопки переключения папок + название текущей папки/альбома
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -562,7 +616,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Выпадающий список папок
                 if (showFolderPicker) {
                     Spacer(Modifier.height(6.dp))
                     Column(
@@ -612,7 +665,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Панель чёрного списка удалённых песен
                 if (showDeletedList) {
                     Spacer(Modifier.height(6.dp))
                     Column(
@@ -710,7 +762,6 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(8.dp))
 
-                // КРУПНАЯ ШИРОКАЯ КНОПКА УДАЛЕНИЯ СВЕРХУ
                 val isCountingDelete = pendingDel != null
                 Button(
                     onClick = { AudioPlayerManager.onDeleteButtonClicked(context) },
@@ -829,7 +880,6 @@ class MainActivity : ComponentActivity() {
 
                 Spacer(Modifier.height(4.dp))
 
-                // Широкая полоса перемотки под палец
                 ThickCarSeekBar(
                     positionMs = positionMs,
                     durationMs = durationMs,
@@ -845,7 +895,6 @@ class MainActivity : ComponentActivity() {
                     .padding(bottom = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Кнопка умной промотки (дублирует голосовую команду «пролистай» / «промотай»)
                 val nextStep = AudioPlayerManager.nextSmartSeekStepSec()
                 Button(
                     onClick = { AudioPlayerManager.smartForwardSeek(context) },
@@ -1116,7 +1165,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(18.dp))
 
-            // ── Токен ──
             Text("Токен Яндекс.Музыки", color = Color.White, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             OutlinedTextField(
@@ -1154,7 +1202,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(18.dp))
 
-            // ── Ссылка + кнопка История ──
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1202,7 +1249,6 @@ class MainActivity : ComponentActivity() {
                 colors = fieldColors(),
             )
 
-            // ── Кнопки быстрой вставки и добавления в очередь ──
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
                 Button(
@@ -1233,7 +1279,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // ── Список очереди ссылок ──
             if (linkQueue.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
                 Column(
@@ -1296,7 +1341,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // ── Панель истории сборок и ссылок ──
             if (showHistory) {
                 Spacer(Modifier.height(10.dp))
                 Column(
@@ -1451,7 +1495,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(16.dp))
 
-            // ── Качество (по умолчанию MP3 320) ──
             Text("Качество", color = Color.White, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             Row {
@@ -1470,7 +1513,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(14.dp))
 
-            // ── Кнопки управления загрузкой сразу под плашками качества ──
             if (!busy) {
                 val hasInputUrl = url.trim().isNotBlank()
                 val totalToRun = linkQueue.size + if (hasInputUrl) 1 else 0
@@ -1579,7 +1621,6 @@ class MainActivity : ComponentActivity() {
 
             Spacer(Modifier.height(14.dp))
 
-            // ── Галочки параметров ниже кнопки «Скачать» ──
             CheckRow("Переупаковывать FLAC в настоящий .flac", nativeFlac) {
                 nativeFlac = it; settings.nativeFlac = it
             }
@@ -1599,7 +1640,6 @@ class MainActivity : ComponentActivity() {
                 vibrateOnFinish = it; settings.vibrateOnFinish = it
             }
 
-            // ── Список скачанных песен (Журнал) ──
             if (log.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
                 Row(
