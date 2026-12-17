@@ -84,20 +84,17 @@ object AudioPlayerManager {
     var coverBitmap by mutableStateOf<ImageBitmap?>(null)
     var ambientColor by mutableStateOf(Color(0xFF1C1C34))
 
-    // Состояние отложенного удаления (4 секунды на отмену, пока уже играет следующий трек)
     var pendingDeleteTrack by mutableStateOf<LocalAudioTrack?>(null)
     var deleteCountdownSec by mutableIntStateOf(0)
     private var pendingDeleteOriginalIndex: Int = -1
     private var pendingDeleteFolder: String = ALL_FOLDERS
 
-    // Резервный системный запрос, если пользователь ещё не выдал постоянный доступ к файлам
     var pendingSystemDeleteSender by mutableStateOf<IntentSender?>(null)
     private var pendingSystemDeleteTrack: LocalAudioTrack? = null
 
     private var deleteTimerRunnable: Runnable? = null
     private var lastLoadedArtUri: String = ""
 
-    /** Слушатель отключения AUX, наушников или Bluetooth-гарнитуры. */
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
@@ -109,12 +106,6 @@ object AudioPlayerManager {
         }
     }
 
-    /**
-     * Слушатель аудиофокуса:
-     * - При запуске Яндекс.Музыки / YouTube (AUDIOFOCUS_LOSS) сразу ставит на паузу.
-     * - При подсказках навигатора слегка приглушает громкость и возвращает обратно.
-     * - Игнорирует локальный перехват фокуса нашим же голосовым распознавателем, чтобы «дальше» не ставило паузу.
-     */
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
@@ -175,7 +166,6 @@ object AudioPlayerManager {
         mainHandler.postDelayed(progressTicker, 250L)
     }
 
-    /** Проверяет, выдано ли постоянное разрешение на удаление файлов без запросов Android. */
     fun hasAllFilesPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
@@ -187,6 +177,7 @@ object AudioPlayerManager {
     fun initSystemHooks(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        EqualizerManager.ensureLoaded(appCtx)
         if (!noisyReceiverRegistered) {
             try {
                 val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
@@ -319,7 +310,6 @@ object AudioPlayerManager {
         return currentPlaylist.getOrNull(currentIndex)
     }
 
-    /** Сканирует только папку Music/MusicDownloader и её подпапки. */
     fun refreshLibrary(context: Context, keepCurrentTrack: Boolean = true) {
         initSystemHooks(context)
         val appCtx = context.applicationContext
@@ -445,6 +435,7 @@ object AudioPlayerManager {
             )
             mp.setDataSource(context.applicationContext, track.uri)
             mp.setOnPreparedListener { player ->
+                EqualizerManager.attachToSession(context, player.audioSessionId)
                 durationMs = player.duration.toLong().coerceAtLeast(track.durationMs)
                 positionMs = 0L
                 player.start()
@@ -482,6 +473,7 @@ object AudioPlayerManager {
                     abandonAudioFocus()
                 } else {
                     if (requestAudioFocus(context)) {
+                        EqualizerManager.attachToSession(context, mp.audioSessionId)
                         mp.start()
                         AudioPlayerManager.isPlaying = true
                         pausedByTransientFocus = false
@@ -521,7 +513,6 @@ object AudioPlayerManager {
         updateMediaSessionState()
     }
 
-    /** Возвращает размер следующего умного шага перемотки в секундах (20 -> 20 -> 10). */
     fun nextSmartSeekStepSec(): Int {
         return when {
             positionMs < 18_000L -> 20
@@ -530,12 +521,6 @@ object AudioPlayerManager {
         }
     }
 
-    /**
-     * Умная промотка для быстрой оценки трека:
-     * 1-я промотка (начало трека): +20 сек (к началу куплета)
-     * 2-я промотка (до 38-й сек): +20 сек (к припеву)
-     * Далее: по +10 сек
-     */
     fun smartForwardSeek(context: Context) {
         if (currentTrack() == null) return
         val total = durationMs.coerceAtLeast(1L)
@@ -584,11 +569,6 @@ object AudioPlayerManager {
         playAt(context, prevIdx)
     }
 
-    /**
-     * Нажатие на большую кнопку «Удалить» (или голосовая команда «удали» / «отмена»):
-     * 1) Сразу переключает плеер на следующую песню.
-     * 2) Запускает 4-секундный таймер отмены (при отмене возвращает удаляемую песню).
-     */
     fun onDeleteButtonClicked(context: Context) {
         initSystemHooks(context)
         val appCtx = context.applicationContext
@@ -664,7 +644,6 @@ object AudioPlayerManager {
         mainHandler.postDelayed(r, 1000L)
     }
 
-    /** Если пользователь переключил трек во время обратного отсчёта — удаляем сразу. */
     fun commitPendingDeleteImmediately(context: Context) {
         val target = pendingDeleteTrack ?: return
         cancelPendingDelete()
@@ -746,6 +725,7 @@ object AudioPlayerManager {
     }
 
     private fun releasePlayer() {
+        EqualizerManager.release()
         try {
             mediaPlayer?.stop()
         } catch (_: Exception) {}
@@ -755,7 +735,6 @@ object AudioPlayerManager {
         mediaPlayer = null
     }
 
-    /** Извлекает обложку и средний цвет превьюшки в фоновом потоке. */
     private fun loadArtworkAsync(context: Context, track: LocalAudioTrack) {
         val uriKey = track.uri.toString()
         if (uriKey == lastLoadedArtUri) return
@@ -790,7 +769,6 @@ object AudioPlayerManager {
         }.start()
     }
 
-    /** Быстро считает средний цвет по сетке 16x16 и слегка приглушает для читаемости текста. */
     private fun computeAverageAmbientColor(src: Bitmap): Color {
         return try {
             val tiny = Bitmap.createScaledBitmap(src, 16, 16, true)
@@ -907,7 +885,6 @@ object AudioPlayerManager {
             }
         } catch (_: Exception) {}
 
-        // Резервный прямой обход Music/MusicDownloader для только что скачанных файлов
         try {
             @Suppress("DEPRECATION")
             val rootDir = File(
